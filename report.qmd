@@ -1,0 +1,111 @@
+---
+title: "Characterising the shape of IMDb rating distributions"
+subtitle: "A functional-form bake-off across ~500 high-vote titles"
+format:
+  html:
+    toc: true
+    code-fold: true
+execute:
+  echo: true
+  warning: false
+---
+
+## Purpose
+
+IMDb's 1-10 vote histograms are routinely bimodal/J-shaped rather than
+unimodal. The question here isn't "is this title being brigaded" -- it's
+whether there's a simple, parsimonious, explainable functional form that
+characterises the *shape* of these distributions well across thousands of
+titles, decomposing each into:
+
+1. a smooth "consensus opinion" component,
+2. an endogenous extra-1s/extra-10s term that scales with how good or bad
+   the consensus already is (some people just rate at the extremes), and
+3. whatever's left over, which only becomes a meaningful residual signal
+   once estimated *across* many titles rather than one at a time.
+
+This report runs four candidate forms (`R/03_fit_models.R`) against a
+~500-title stratified sample (`R/01_get_title_list.R`, `R/02_scrape_histograms.R`)
+and compares them (`R/04_compare_models.R`).
+
+## Pipeline
+
+```{r}
+#| eval: false
+source("R/01_get_title_list.R")      # official bulk datasets, no scraping
+source("R/02_scrape_histograms.R")   # run_smoke_test() first, then run_full_batch()
+source("R/03_fit_models.R")          # run_all_titles()
+source("R/04_compare_models.R")      # win tables, LRT, overlay plot
+```
+
+Run these in order, from the project root, with `data/` writable. Each step
+caches its output, so re-running is idempotent and resumable.
+
+## Candidate models
+
+| Model | Structure | Free params | Role |
+|---|---|---|---|
+| M0 | Shifted Beta-Binomial(9, α, β) | 2 | Baseline: is there boundary inflation at all? |
+| M1 | CUB (shifted-Binomial feeling + Uniform uncertainty) | 2 | Standard ordinal-rating comparator |
+| M2 | M0 + free inflation π₁, π₁₀ | 4 | The original "contamination" spec, fit honestly per title |
+| M3 | M0 + inflation linked to M0's own mean via logit | 6 | "Extremity of opinion drives extra 1s/10s" |
+
+M0 ⊂ M2 ⊂ M3 (nested by fixing the added parameters to zero), so likelihood-
+ratio tests are valid between adjacent pairs; M1 is a non-nested comparator.
+
+## Results
+
+```{r}
+#| eval: false
+library(tidyverse)
+
+win_table_aic <- read_csv("data/processed/model_fits_summary.csv") |>
+  group_by(tconst) |>
+  slice_min(aic, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  count(model, name = "n_titles_best") |>
+  mutate(pct = round(100 * n_titles_best / sum(n_titles_best), 1))
+
+win_table_aic
+```
+
+```{r}
+#| eval: false
+lrt <- read_csv("data/processed/lrt_results.csv")
+
+lrt |>
+  summarise(
+    pct_M2_beats_M0 = round(100 * mean(p_M0_M2 < .05, na.rm = TRUE), 1),
+    pct_M3_beats_M2 = round(100 * mean(p_M2_M3 < .05, na.rm = TRUE), 1)
+  )
+```
+
+![Fitted vs. actual histograms, one title per decade](data/processed/fitted_vs_actual.png)
+
+## Reading the results
+
+Fill in once the pipeline has actually run against real data -- this is
+scaffolding, not a finding. Things worth checking specifically:
+
+- **Does M2 beat M0 almost everywhere?** If yes, that's just confirming
+  bimodality is common (already well documented -- Schoenmueller, Netzer &
+  Stahl 2020, *JMR*), not evidence of anything about *why*.
+- **Does M3 beat M2 on BIC, not just AIC?** BIC's heavier parameter penalty
+  is the more honest test of whether linking π₁/π₁₀ to the consensus mean
+  is earning its complexity, versus M2's free (and individually
+  unidentifiable) per-title inflation constants.
+- **Where does the fitted-vs-actual overlay visibly fail?** Titles where
+  even M3 misses the histogram shape are the ones where a genuinely
+  different mechanism (e.g. an actual coordinated brigading event, or a
+  franchise/anthology structure with truly bimodal *fandom* rather than
+  bimodal *manipulation*) is likely at play -- flag these for the next
+  stage rather than trying to force-fit them here.
+
+## Next stage (not in this report)
+
+Once a winning functional form is confirmed on this sample, the identifiable
+version of "is this title unusual" requires pooling M3 across the full
+corpus (hierarchical/partial-pooling model, title-level random effect on the
+residual boundary mass) rather than trusting any single title's π₁/π₁₀ in
+isolation -- see prior discussion for why solo-title estimates of
+contamination aren't identified from the histogram alone.
