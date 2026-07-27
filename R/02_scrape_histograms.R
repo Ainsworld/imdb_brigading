@@ -58,16 +58,52 @@ find_histogram <- function(node, depth = 0, max_depth = 25) {
 
 # ---- single-title fetch ---------------------------------------------------
 
-fetch_histogram <- function(tconst) {
+or_none <- function(x) if (is.null(x) || length(x) == 0) "(none)" else x
+
+fetch_histogram <- function(tconst, verbose_on_failure = TRUE) {
   url <- paste0("https://www.imdb.com/title/", tconst, "/ratings/")
 
   resp <- request(url) |>
     req_user_agent(user_agent_string) |>
-    req_headers(`Accept-Language` = "en-US,en;q=0.9") |>
+    req_headers(
+      `Accept-Language` = "en-US,en;q=0.9",
+      `Accept` = "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+      `Accept-Encoding` = "gzip, deflate, br",
+      `Sec-Fetch-Mode` = "navigate",
+      `Sec-Fetch-Site` = "none",
+      `Sec-Fetch-Dest` = "document",
+      `Upgrade-Insecure-Requests` = "1"
+    ) |>
     req_retry(max_tries = 3, backoff = function(n) 5) |>
     req_perform()
 
-  html <- resp_body_string(resp)
+  ## An empty 2xx body (rather than a normal HTTP error) here is the
+  ## signature of edge-level bot detection (Akamai/similar), not a header
+  ## problem -- these systems commonly fingerprint the TLS handshake itself
+  ## (JA3/JA4), which a UA string can't spoof, and respond with a
+  ## seemingly-successful but empty page rather than an explicit 403. If
+  ## that's what's happening, this diagnostic block will show a 200 status
+  ## with content-length 0 or missing, and the fix is a genuine browser
+  ## engine (e.g. `chromote`), not more httr2 headers. If it shows something
+  ## else (redirect, 403, consent-wall HTML), the fix is different -- read
+  ## what actually gets printed before assuming which.
+  html <- tryCatch(
+    resp_body_string(resp),
+    error = function(e) {
+      if (verbose_on_failure) {
+        message("---- diagnostic for ", tconst, " ----")
+        message("HTTP status: ", resp_status(resp))
+        message("Content-Length: ", or_none(resp_header(resp, "content-length")))
+        message("Content-Type: ", or_none(resp_header(resp, "content-type")))
+        message("Content-Encoding: ", or_none(resp_header(resp, "content-encoding")))
+        message("Full response headers:")
+        print(resp_headers(resp))
+        raw_len <- length(resp_body_raw(resp))
+        message("Raw body length (bytes): ", raw_len)
+      }
+      stop("Empty or unreadable response body for ", tconst, ": ", conditionMessage(e))
+    }
+  )
   page <- read_html(html)
 
   script_node <- page |> html_element("script#__NEXT_DATA__")

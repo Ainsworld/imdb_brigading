@@ -17,7 +17,7 @@
 ##      and (2) if a model wins on paper but visibly misses the shape.
 
 library(tidyverse)
-source("R/03_fit_models.R")  # for bb_pmf(), cub_pmf(), softmax3()
+source("R/03_fit_models.R")  # for bb_pmf(), cub_pmf(), softmax3(), fitted_probs()
 
 fits <- readRDS("data/processed/model_fits_full.rds")
 titles <- read_csv("data/processed/bakeoff_sample_titles.csv", show_col_types = FALSE)
@@ -74,25 +74,6 @@ message(
 write_csv(lrt_table, "data/processed/lrt_results.csv")
 
 # ---- 3. fitted-vs-actual overlays for a stratified subsample ---------------
-
-fitted_probs <- function(model, params) {
-  switch(model,
-    M0 = bb_pmf(params$a, params$b),
-    M1 = cub_pmf(params$pi, params$xi),
-    M2 = {
-      f <- bb_pmf(params$a, params$b)
-      c(params$pi1 + (1 - params$pi1 - params$pi10) * f[1],
-        (1 - params$pi1 - params$pi10) * f[2:9],
-        params$pi10 + (1 - params$pi1 - params$pi10) * f[10])
-    },
-    M3 = {
-      f <- bb_pmf(params$a, params$b)
-      c(params$pi1 + (1 - params$pi1 - params$pi10) * f[1],
-        (1 - params$pi1 - params$pi10) * f[2:9],
-        params$pi10 + (1 - params$pi1 - params$pi10) * f[10])
-    }
-  )
-}
 
 # one title per year_bin (highest-vote title in that bin), for a compact
 # visual sanity check spanning the full time range

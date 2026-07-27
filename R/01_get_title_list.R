@@ -12,6 +12,7 @@
 ## franchise titles (which vote-count alone would over-select).
 
 library(tidyverse)
+library(httr2)
 
 # ---- config ------------------------------------------------------------
 
@@ -31,19 +32,65 @@ min_votes      <- 1000  # need a reasonably populated histogram to fit anything
 year_bin_width <- 10    # decade bins
 year_floor     <- 1950  # bin everything before this into a single "pre-1950" bucket
 
-# ---- download (only if not already cached) ------------------------------
+# ---- download (only if not already cached, with integrity checking) -------
+#
+# base R's download.file() respects options("timeout"), which defaults to a
+# stingy 60s -- title.basics.tsv.gz is ~220MB uncompressed-on-the-wire and
+# will not reliably finish in that window. Worse, a timed-out download.file()
+# call can still leave a truncated .gz file sitting on disk, which a later
+# run will then treat as "already cached" and silently skip re-downloading.
+# read_tsv() on a truncated gzip stream does NOT reliably error either -- it
+# can just read however many rows it managed to decompress before EOF and
+# return that silently. So: use httr2 (its own timeout, better error surface)
+# and explicitly validate every file -- cached or freshly downloaded -- by
+# test-decompressing it before trusting it.
 
-download_if_missing <- function(url, dest) {
-  if (!file.exists(dest)) {
-    message("Downloading ", url)
-    download.file(url, dest, mode = "wb", quiet = TRUE)
-  } else {
-    message("Using cached file: ", dest)
-  }
+file_looks_valid <- function(path, min_bytes = 1e6) {
+  if (!file.exists(path) || file.size(path) < min_bytes) return(FALSE)
+  ok <- tryCatch(
+    {
+      con <- gzfile(path, "rt")
+      on.exit(close(con), add = TRUE)
+      length(readLines(con, n = 5)) > 0
+    },
+    error = function(e) FALSE,
+    warning = function(w) FALSE
+  )
+  isTRUE(ok)
 }
 
-download_if_missing(basics_url, basics_path)
-download_if_missing(ratings_url, ratings_path)
+ensure_dataset <- function(url, dest, max_tries = 3) {
+  for (attempt in seq_len(max_tries)) {
+    if (file_looks_valid(dest)) {
+      message("Using cached file: ", dest)
+      return(invisible(dest))
+    }
+    if (file.exists(dest)) {
+      message("Cached file at ", dest, " failed integrity check -- removing and re-downloading.")
+      file.remove(dest)
+    }
+    message("Downloading ", url, " (attempt ", attempt, "/", max_tries, ")")
+    tryCatch(
+      {
+        request(url) |>
+          req_timeout(600) |>
+          req_perform(path = dest)
+      },
+      error = function(e) message("Download attempt failed: ", conditionMessage(e))
+    )
+  }
+  if (!file_looks_valid(dest)) {
+    stop(
+      "Could not obtain a valid, complete copy of ", url, " after ", max_tries,
+      " attempts. Check your network connection and re-run -- this step needs ",
+      "the full file, not a partial one."
+    )
+  }
+  invisible(dest)
+}
+
+ensure_dataset(basics_url, basics_path)
+ensure_dataset(ratings_url, ratings_path)
 
 # ---- load ----------------------------------------------------------------
 
@@ -93,6 +140,8 @@ candidates <- basics |>
 # Equal quota per year bin (leftover from thin bins redistributed to the rest),
 # then top-numVotes within each bin up to its quota.
 
+#candidates |> view()
+
 n_bins <- n_distinct(candidates$year_bin)
 base_quota <- floor(target_n / n_bins)
 
@@ -115,10 +164,16 @@ while (leftover > 0 && any(quotas$quota < quotas$available)) {
   leftover <- target_n - sum(quotas$quota)
 }
 
+## NOTE: slice_max()'s `n` argument is not data-masked in current dplyr --
+## it's evaluated once, outside the per-group data context, so a per-group
+## column like `quota` (via first(quota)) raises "object 'quota' not found"
+## even though `quota` is a perfectly good column. Rank-then-filter with
+## row_number(), which *is* fully data-masked per group, does the same job.
 sample_titles <- candidates |>
   left_join(quotas |> select(year_bin, quota), by = "year_bin") |>
   group_by(year_bin) |>
-  slice_max(order_by = numVotes, n = first(quota), with_ties = FALSE) |>
+  arrange(desc(numVotes), .by_group = TRUE) |>
+  filter(row_number() <= quota) |>
   ungroup() |>
   select(tconst, titleType, primaryTitle, startYear, year_bin, genres, averageRating, numVotes) |>
   arrange(desc(numVotes))

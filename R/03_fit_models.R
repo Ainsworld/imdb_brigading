@@ -69,6 +69,31 @@ softmax3 <- function(z1, z10) {
   list(p_none = w[1], pi1 = w[2], pi10 = w[3])
 }
 
+# Given a fitted model's name and its params list (as stored in the `params`
+# list-column produced below), return the length-10 fitted probability
+# vector for ratings 1:10. Shared by 04_compare_models.R (posterior-predictive
+# overlays) and 05_visualise.R (per-title browser / Shiny app) so there's one
+# definition of "what does this model predict" rather than two copies that
+# can drift apart.
+fitted_probs <- function(model, params) {
+  switch(model,
+    M0 = bb_pmf(params$a, params$b),
+    M1 = cub_pmf(params$pi, params$xi),
+    M2 = {
+      f <- bb_pmf(params$a, params$b)
+      c(params$pi1 + (1 - params$pi1 - params$pi10) * f[1],
+        (1 - params$pi1 - params$pi10) * f[2:9],
+        params$pi10 + (1 - params$pi1 - params$pi10) * f[10])
+    },
+    M3 = {
+      f <- bb_pmf(params$a, params$b)
+      c(params$pi1 + (1 - params$pi1 - params$pi10) * f[1],
+        (1 - params$pi1 - params$pi10) * f[2:9],
+        params$pi10 + (1 - params$pi1 - params$pi10) * f[10])
+    }
+  )
+}
+
 neg_loglik_multinom <- function(counts, p) {
   p <- pmax(p, eps)
   p <- p / sum(p)  # guard against tiny numerical drift

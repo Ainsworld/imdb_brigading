@@ -1,0 +1,175 @@
+# Decisions and rationale
+
+Context for picking this project back up cold, without the chat history it
+was designed in. Written for a future Claude (or Mark) who needs the "why",
+not just the "what" -- README.md has the what.
+
+## Origin and the pivot away from "de-brigading"
+
+The original idea (from a year-old ChatGPT conversation, prompted by
+suspicion that Snow White (2025)'s IMDb score was polluted by political
+vote-brigading): fit a Beta distribution to the "genuine" opinion
+distribution, treat spikes at 1 and 10 as contamination from bad-faith
+voters, and back out a "true" de-brigaded score.
+
+**This was rejected as originally framed**, for a specific, checkable
+reason, not a vague hunch:
+
+A Beta(alpha, beta) with alpha, beta < 1 is *itself* U-shaped -- it puts
+high density exactly at the 1/10 boundary. So from a single title's 10-cell
+histogram, "20% of voters are genuine extremists" and "10% are genuine
+extremists + 10% are brigaders" fit equally well. The contamination
+proportion and the smooth distribution's own boundary density sit at
+literally the same location in the data and trade off against each other.
+This isn't a fitting difficulty to engineer around -- it's a structural
+non-identifiability of the single-title model.
+
+Corroborating evidence this is a real, general phenomenon and not just an
+IMDb quirk: Schoenmueller, Netzer & Stahl (2020, *Journal of Marketing
+Research* 57(5):853-877) found bimodal/polar rating distributions across
+280M reviews on 25 platforms, driven by **"polarity self-selection"** --
+people with extreme experiences are simply more likely to bother rating at
+all. No manipulation required to produce the shape we were trying to
+"correct."
+
+Prior art check also debunked ChatGPT's claim that "no one has published a
+formal model like this": a 2025 PLOS ONE paper on *Taskmaster UK*
+(PMC12422456) fits essentially the same tri-modal architecture (delta at 1
++ delta at 10 + Gaussian for 2-9) to IMDb episode histograms -- but
+explicitly treats the spikes as a **polarisation feature**, not a fraud
+correction. That's the framing this project adopted.
+
+**Current framing**: characterise the *shape* of rating distributions --
+smooth consensus + extra boundary mass -- as a descriptive, explainable
+decomposition applied at scale, useful in its own right (Mark has always
+found the shapes interesting), without claiming to detect or remove fraud.
+
+## Why pooling across titles matters (and why it's not built yet)
+
+The identifiability problem above is specific to fitting one title in
+isolation. Mark's insight that unlocked this: if you pool the relationship
+between "how extreme is the smooth consensus" and "how much extra boundary
+mass exists" across hundreds of titles, a title's *residual* after that
+population-level relationship becomes a meaningful outlier signal --
+because now you're not asking one title's 10 numbers to identify 4
+parameters, you're asking hundreds of titles' worth of data to identify a
+population relationship, with each title contributing one data point to
+that larger estimation problem.
+
+This is a genuine methodological upgrade, not just "more data" -- but **it
+is not built yet**. Scripts 01-06 are all solo-title MLE fits (M0-M3 fit
+independently per title). The natural "M4" -- a hierarchical/partial-pooling
+model (title-level random effect on the residual boundary mass, likely via
+`brms`/Stan given the fast-frequentist scripts already exist as a
+prerequisite bake-off) -- is the acknowledged next stage, deliberately
+deferred until the functional-form bake-off on ~500 titles confirms which
+smooth-family + link-function combination is worth pooling in the first
+place.
+
+**Until M4 exists, do not over-interpret a single title's M2/M3 pi1/pi10 as
+"this much of the rating is contamination."** That's exactly the claim the
+identifiability argument above rules out at the solo-title level.
+
+## Model architecture (M0-M3)
+
+Built from named, citable statistical families rather than invented from
+scratch:
+
+- **M0** -- shifted Beta-Binomial(size=9, alpha, beta). Standard family for
+  discrete rating-count data (cf. "Discrete Beta and Shifted Beta-Binomial
+  models for rating and ranking data", *Environmental and Ecological
+  Statistics* 31, 2024).
+- **M1** -- CUB (Combination of Uniform and Binomial), Piccolo/Iannario's
+  ordinal-rating decomposition into a shifted-Binomial "feeling" component
+  and a Uniform "uncertainty" component. Included as the standard comparator
+  from the ordinal-data literature (CRAN package `CUB` exists and has a
+  shelter-effect extension, `cubshe`, for a *single* inflated category --
+  see "not implemented" note below). Implemented here from the closed-form
+  pmf directly rather than calling the package, to avoid depending on an
+  R package API that couldn't be verified against in this environment (no R
+  interpreter available while writing it).
+- **M2** -- M0 + free inflation at 1 and 10 (pi1, pi10 as independent
+  parameters). This is the original spec, kept as the nested comparison
+  point against M3 -- known to be individually non-identifiable per the
+  discussion above, fit anyway because the *comparison* M0 vs M2 (via LRT)
+  is still informative about whether boundary inflation exists at all, even
+  though *how much* isn't trustworthy per-title.
+- **M3** -- M2, but pi1/pi10's logit-scale parameters are linear functions
+  of the Beta-Binomial's own mean (`mu = a/(a+b)`), operationalising "extra
+  extreme ratings scale with how good/bad the consensus already is." This
+  specific link function (endogenous inflation tied to the smooth
+  component's own location) does not have a direct literature precedent
+  found during the prior-art search -- it's the one genuinely novel piece
+  here, not a lookup.
+
+Nesting: M0 (subset of M2 via pi1=pi10=0) subset of M2 (subset of M3 via
+c1_1=c1_10=0) subset of M3. Verified numerically (not just asserted) by
+reimplementing the pmf formulas in Python and confirming exact reduction at
+machine precision -- see the verification transcript in this project's build
+history if you need to re-check; it's not stored as a file here, just
+described so you know it was actually done rather than assumed.
+
+M1 is *not* nested with the others (different smooth-component family
+entirely), so it's a comparator, not part of the LRT chain.
+
+### Not implemented: two-sided CUB shelter effect
+
+CUB's shelter-effect extension (Iannario 2012) only supports a single
+shelter category. A faithful CUB-family analogue of "extra mass at *both*
+1 and 10" would need a custom two-shelter extension of the CUB package
+internals. Skipped in favour of M2/M3 (Beta-Binomial-based), which handle
+two-sided inflation natively. If M1 turns out to fit surprisingly well in
+the bake-off despite having no boundary-specific term at all, that itself
+is a useful/surprising result worth flagging rather than ignoring.
+
+## Engine choice: fast frequentist first
+
+Explicit steer from Mark: MLE via `optim()` (implemented from scratch per
+model, `extraDistr::dbbinom()` for the Beta-Binomial pmf) rather than
+`brms`/Stan, specifically for the initial ~500-title bake-off, to keep
+iteration fast. Bayesian/hierarchical treatment (M4, see above) is
+explicitly deferred to a later stage once a functional form has won.
+
+## Sample design
+
+~500 titles (movies + TV episodes mixed), stratified by decade (equal quota
+per year-bin, leftover redistributed to bins with spare titles, capped by
+availability), top-numVotes within each bin. Rationale for stratifying: raw
+vote-count ranking alone would produce a sample dominated by 2010s-2020s
+franchise titles, which is exactly the population most likely to have
+genuine fandom-driven (not necessarily "brigaded") polarity -- stratifying
+by era means the bake-off tests the functional forms against the full range
+of "ordinary" rating-shape variation, not just the highest-polarity modern
+subset. `min_votes = 1000` floor exists so every title has enough data to
+fit a 4-6 parameter model without the fit being pure noise.
+
+## Scraping / IMDb Conditions of Use
+
+IMDb's Conditions of Use prohibit "data mining, robots, screen scraping...
+except with express written consent." Mark's explicit position (the
+standard his team was given by Legal at Schroders): scraping that doesn't
+functionally deprive the organisation of business it would otherwise have
+gotten is fair game absent a login (a login constitutes contract
+formation via accepting terms; viewing a public ratings page does not).
+This project's design already minimises exposure regardless of that
+stance: the bulk of the data (title list, vote counts, average ratings)
+comes from IMDb's *official* non-commercial dataset export
+(`datasets.imdbws.com`), which needs no scraping at all. Only the per-score
+histogram (not available in the bulk export) requires hitting the
+`/ratings/` subpage, and that's scoped to ~500 titles with sequential,
+rate-limited, cached requests -- not a bulk crawl. Output is a personal
+research project / at-most a blog post, not a commercial product.
+
+## Open questions for whoever picks this up next
+
+1. Does the bake-off actually show M3 beating M2 on BIC (not just AIC) --
+   i.e. is the "extremity-linked inflation" idea earning its complexity, or
+   is free per-title inflation (M2) just as good once you penalise
+   parameters properly?
+2. Where does even M3 visibly fail the fitted-vs-actual overlay? Those are
+   the candidates for "something else is going on" (whether that's a real
+   brigading event or a franchise/anthology structure with genuinely
+   bimodal fandom, this project takes no position on).
+3. Build M4 (pooled/hierarchical) once (1) has an answer -- that's the
+   stage where "how unusual is this title" becomes a defensible claim
+   rather than a per-title artefact of prior choice.
