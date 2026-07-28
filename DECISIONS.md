@@ -160,7 +160,7 @@ histogram (not available in the bulk export) requires hitting the
 rate-limited, cached requests -- not a bulk crawl. Output is a personal
 research project / at-most a blog post, not a commercial product.
 
-## Scraper fetch mechanism: chromote, not httr2
+## Scraper fetch mechanism: chromote, then a direct GraphQL call
 
 Script 02 originally used `httr2` for plain HTTP GETs. Confirmed (from the
 request headers a real browser sends to the same URL: an `aws-waf-token`
@@ -208,6 +208,56 @@ scraping-free pilot dataset for the M0-M3 functional-form bake-off while
 the live scraper is paused -- it has no `tconst`, so it's a separate,
 parallel data source rather than a drop-in replacement for the rest of
 this pipeline (which is keyed by `tconst` throughout).
+
+Mark then captured, via Chrome DevTools Network tab, the actual request
+IMDb's own ratings-page voter-segment tabs make client-side:
+
+```
+GET https://caching.graphql.imdb.com/
+  ?operationName=TitleFilteredHistogramData
+  &variables={"locale":"en-US","tconst":"tt4154664"}
+  &extensions={"persistedQuery":{"sha256Hash":"c71d563878017cde156ab1bdc06ff541ef95f26aaff95c655a90acde02a20f22","version":1}}
+```
+
+Two things make this different from the page-scraping attempts:
+
+1. It hits `caching.graphql.imdb.com`, a separate host from the
+   WAF-gated `www.imdb.com` HTML delivery -- the same backend IMDb's own
+   web client and apps call for data.
+2. The captured request still carried an `aws-waf-token` cookie, so this
+   is **not** a WAF bypass -- it's reusing a token Mark's own browser
+   session had already legitimately earned by browsing normally. That is
+   a meaningfully different thing from the automation-evasion path
+   (spoofing `navigator.webdriver`, faking a browser that never actually
+   loaded the page) that was deliberately not pursued above: this
+   automates a request Mark's own already-authenticated session is
+   already entitled to make, rather than tricking the WAF into granting a
+   *fresh* token to a client pretending to be something it isn't.
+
+Script 02 was rewritten a third time around this: plain `httr2`, Mark's
+session cookie supplied from a local gitignored file
+(`data/raw/imdb_cookie.txt`, never hardcoded or committed -- it's live
+auth material), no chromote, no browser at all needed for the actual
+per-title fetches.
+
+Real caveats, not glossed over:
+
+- The cookie/token will expire on some unknown schedule; refreshing it is
+  a simple manual step (re-copy from DevTools), documented in
+  `README.md`.
+- Untested: whether AWS WAF binds the token to the TLS fingerprint of the
+  client that originally requested it. If so, a plain httr2 client could
+  still get rejected even with a technically-valid cookie, because its
+  TLS handshake doesn't match the browser's. If that happens, the
+  fallback is having `chromote` attach to Mark's *actual, already-running*
+  browser via `--remote-debugging-port` (so requests genuinely come from
+  the browser that earned the token) rather than launching a fresh
+  headless instance -- deliberately not built pre-emptively; only worth
+  the added complexity if the simple approach here actually fails.
+- The exact response JSON shape for `TitleFilteredHistogramData` hasn't
+  been observed yet (only response headers were captured, not the body).
+  `find_histogram()`'s schema-tolerant search should still find it
+  wherever it lands, but this needs a real smoke test, not an assumption.
 
 ## Open questions for whoever picks this up next
 

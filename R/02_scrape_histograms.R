@@ -1,97 +1,93 @@
 ## 02_scrape_histograms.R
 ##
 ## Pull the per-score (1-10) vote histogram for each title in the bake-off
-## sample from IMDb's /title/{tconst}/ratings/ subpage. This is the one part
-## of the pipeline that isn't covered by the official bulk datasets, so it's
-## the one part exposed to IMDb's Conditions of Use scraping clause.
+## sample. This is the one part of the pipeline not covered by the official
+## bulk datasets, so it's the one part exposed to IMDb's Conditions of Use
+## scraping clause -- see DECISIONS.md for Mark's stated position on that.
 ##
-## Kept deliberately polite regardless of legal stance: sequential requests,
-## a real browser, and on-disk caching so a re-run never re-fetches a title
-## it already has. This is a personal / non-commercial research pass over
-## ~500 titles, not a production crawler.
-##
-## WHY THIS USES A REAL BROWSER (chromote), NOT httr2/curl
+## HOW THIS WORKS NOW: direct GraphQL call, not page-scraping
 ## --------------------------------------------------------------------------
-## The first version of this file used httr2 for plain HTTP GETs. That hit
-## two failures in sequence:
-##   1. "Empty body" on every request -- fixed by adding fuller browser-shaped
-##      headers (Accept/Accept-Encoding/Sec-Fetch-*).
-##   2. "No __NEXT_DATA__ script block found" on every request AFTER that fix
-##      -- but Mark then pasted the real page source from his own browser,
-##      which clearly contains a valid <script id="__NEXT_DATA__"> with the
-##      real histogram data in it. So the tag genuinely exists; httr2 just
-##      wasn't getting it.
+## Two earlier approaches were tried and both hit AWS WAF Bot Control on
+## https://www.imdb.com/title/{tconst}/ratings/ :
+##   1. httr2 plain HTTP GET -- empty body, then (after better headers) a
+##      body that parsed as HTML but had no real __NEXT_DATA__ content.
+##   2. chromote headless Chrome -- an escalating block (hung requests, then
+##      a bare, unbranded 403 Forbidden).
 ##
-## Root cause, confirmed from the request headers Mark's own browser sent to
-## the same URL: an `aws-waf-token` cookie, an `x-amzn-waf-frontier-ja4`
-## header (a TLS fingerprint), and `x-amzn-waf-frontier-bot-control`. This is
-## AWS WAF Bot Control gating the page behind a JS proof-of-work challenge --
-## a real browser executes the challenge script, earns a token, and *then*
-## gets served the real page. A plain HTTP client never executes that JS, so
-## it never earns the token and gets served a shell/interstitial instead --
-## consistent with both failures above (empty body, then a body that parses
-## as HTML but doesn't contain the real script content).
+## Mark then captured the actual browser request the ratings page's voter-
+## segment tabs make, via Chrome DevTools Network tab. It's a GET to a
+## *separate* host IMDb's own site (and apps) use for data, not the WAF-
+## gated HTML delivery:
 ##
-## The histogram JSON *schema* has NOT changed -- what Mark pasted still
-## matches the {rating, voteCount} shape find_histogram() below looks for.
-## Only the fetch mechanism needed to change.
+##   https://caching.graphql.imdb.com/
+##     ?operationName=TitleFilteredHistogramData
+##     &variables={"locale":"en-US","tconst":"tt4154664"}
+##     &extensions={"persistedQuery":{"sha256Hash":"c71d563878017cde156ab1bdc06ff541ef95f26aaff95c655a90acde02a20f22","version":1}}
 ##
-## Fix: drive an actual headless Chrome via the `chromote` package so the
-## challenge JS actually runs, then read __NEXT_DATA__ back out of the live
-## DOM rather than a raw HTTP response body.
+## This is an Apollo "persisted query" -- instead of sending the GraphQL
+## query text, the client sends its sha256 hash (above) plus an
+## operationName and the actual variables (just locale + tconst). The
+## response was small (745 bytes) and 200 OK.
 ##
-## STATUS (as of the chromote smoke test Mark actually ran): PAUSED, not
-## working yet. Two of three smoke-test requests hung waiting for the page
-## to finish loading at all; the third came back with a bare, unbranded
-## `403 Forbidden` (no IMDb chrome, no challenge script -- a flat edge-level
-## deny). That escalating pattern -- silent hang, silent hang, then a clean
-## block -- looks like either (a) short-term IP/session-level rate limiting
-## triggered by several automated page-loads in quick succession today
-## (across both the earlier httr2 attempts and this chromote run), or (b)
-## AWS WAF fingerprinting the headless-Chrome/CDP automation itself and
-## denying it outright rather than issuing a solvable challenge. Can't tell
-## which from one run. (a) is self-resolving with time + much slower pacing;
-## (b) would need spoofing navigator.webdriver / CDP tells before pushing
-## further, which is a real step up in effort and a step further into
-## actively defeating deliberate anti-automation controls rather than just
-## "needs a browser" -- see DECISIONS.md for why that distinction matters
-## enough to pause and ask before doing it.
+## Crucially, that request still carried an `aws-waf-token` cookie -- so
+## this does NOT bypass the WAF; it reuses a token *already earned* by
+## Mark's real browser session when he loaded the site normally. That's a
+## materially different thing from what was tried before: this isn't
+## spoofing a fingerprint or pretending to be a browser that never existed,
+## it's automating a request Mark's own already-authenticated session is
+## already entitled to make, instead of clicking through it 500 times by
+## hand. Worth being explicit about that distinction rather than letting it
+## pass silently -- see DECISIONS.md.
 ##
-## Before retrying: wait several hours (not minutes) to let any short-term
-## IP block clear, then test with ONE title at a time (not run_smoke_test()'s
-## three-in-a-row), with the now much longer default delay below. If the
-## bare 403 recurs even after a long pause and a single slow request, that's
-## stronger evidence for (b) and worth a fresh conversation before writing
-## any evasion code.
+## WHAT THIS MEANS PRACTICALLY: no chromote, no headless browser. Just
+## httr2, with Mark's session cookie supplied from a local, gitignored file
+## (never hardcoded, never committed -- it contains live auth tokens).
 ##
-## Meanwhile: `ggplot2movies` (CRAN) has a `movies` dataset with r1-r10
-## columns -- the actual per-decile vote-share histogram shape, no scraping
-## needed -- for ~58,800 titles. Caveats: movies only (no TV episodes), a
-## frozen ~2009-2010 snapshot (had.co.nz), and the r1-r10 encoding is
-## ambiguous enough in its own documentation ("multiplying by ten gives
-## percentile to nearest 10%") that it's worth checking `rowSums(r1:r10)`
-## against `votes` yourself before trusting it as exact vote counts. Useful
-## as an immediate pilot data source for the M0-M3 bake-off while the live
-## scraper is paused -- not yet wired into this pipeline (different schema,
-## no tconst to join on).
+## CAVEATS, stated plainly rather than assumed away:
+##   - The cookie/token will expire eventually (unknown TTL). When requests
+##     start failing again, refresh it: open any imdb.com page in the
+##     browser, open DevTools > Network, filter "graphql", reload, click
+##     any request to caching.graphql.imdb.com, copy the `cookie` request
+##     header value, and overwrite data/raw/imdb_cookie.txt with it.
+##   - It's possible (not confirmed either way) that AWS WAF binds the
+##     token to the TLS fingerprint of the client that requested it, in
+##     which case a plain httr2 client presenting a *different* fingerprint
+##     could still get rejected even with a valid-looking cookie. This has
+##     NOT been tested yet -- run_smoke_test() first and read the output
+##     before trusting it at scale. If it fails this way, the fallback is
+##     automating Mark's actual already-running browser (chromote can
+##     attach to an existing Chrome/Edge instance via
+##     --remote-debugging-port rather than launching a fresh one) so
+##     requests genuinely come from the browser that earned the token --
+##     not yet built, since it's extra complexity worth trying only if the
+##     simpler approach here actually fails.
+##   - Still be polite: this is lighter-weight than fetching a full page,
+##     but keep sequential requests with a real delay (below) rather than
+##     hammering it just because it's cheap.
+##   - The exact JSON shape of the histogram response hasn't been seen yet
+##     (only the response headers were captured, not the body). find_histogram()
+##     doesn't care about exact nesting -- it searches for the
+##     {rating, voteCount} shape wherever it lands -- but read the printed
+##     smoke-test output before trusting it, in case the field names differ
+##     from the __NEXT_DATA__ version (e.g. voteCount vs count).
 
 library(tidyverse)
-library(chromote)
+library(httr2)
 library(jsonlite)
 
 cache_dir <- "data/raw/histograms"
 dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
-debug_dir <- "data/raw/debug_html"
+debug_dir <- "data/raw/debug_graphql"
 dir.create(debug_dir, recursive = TRUE, showWarnings = FALSE)
+
+cookie_path <- "data/raw/imdb_cookie.txt"
 
 # ---- recursive histogram finder -------------------------------------------
 # Looks for the first node in a parsed-JSON list tree that is itself a list
-# of elements each containing both a `rating` and a `voteCount` field. This
-# is robust to IMDb moving the field *around* in the tree (it currently
-# appears at two different nesting depths -- see comment above), but will
-# still break if they rename the fields themselves -- in which case this
-# function returns NULL and find_histogram() below will error loudly rather
-# than fitting models to garbage.
+# of elements each containing both a `rating` and a `voteCount` field.
+# Robust to the field being nested differently than expected; will return
+# NULL (and fetch_histogram() will error loudly) if IMDb renames the fields
+# themselves, rather than silently fitting models to garbage.
 
 looks_like_histogram <- function(x) {
   is.list(x) && length(x) > 0 &&
@@ -108,76 +104,121 @@ find_histogram <- function(node, depth = 0, max_depth = 25) {
   NULL
 }
 
-# ---- single-title fetch, via headless Chrome -------------------------------
+# ---- session cookie ---------------------------------------------------------
 
 or_none <- function(x) if (is.null(x) || length(x) == 0) "(none)" else x
 
-## A single persistent Chromote session, reused across all fetches --
-## spinning up a fresh Chrome process per title would be far slower and
-## isn't necessary; navigating the same session to a new URL is the normal
-## chromote idiom.
-.chromote_session <- NULL
-
-get_chromote_session <- function() {
-  if (is.null(.chromote_session) || !.chromote_session$is_active()) {
-    .chromote_session <<- ChromoteSession$new()
+get_imdb_cookie <- function() {
+  if (!file.exists(cookie_path)) {
+    stop(
+      "Missing ", cookie_path, ".\n\n",
+      "To get one: open any imdb.com page in your browser, open DevTools ",
+      "(F12) > Network tab, filter on 'graphql', reload the page (or click ",
+      "around a title's ratings breakdown), click any request to ",
+      "caching.graphql.imdb.com, and copy the *value* of the `cookie` ",
+      "request header (a long semicolon-separated string). Paste it as the ",
+      "only line in ", cookie_path, ". This file is gitignored -- it ",
+      "contains live session/auth tokens, never commit it."
+    )
   }
-  .chromote_session
+  cookie <- trimws(readLines(cookie_path, warn = FALSE, n = 1))
+  if (nchar(cookie) < 20) {
+    stop(cookie_path, " looks empty or too short to be a real cookie header. ",
+         "Re-copy it from DevTools (see instructions above).")
+  }
+  cookie
 }
 
-#' Fetch and parse the ratings histogram for one title using a real
-#' (headless) Chrome session, so any AWS WAF JS challenge on the page
-#' actually gets executed before we read the DOM.
+# ---- single-title fetch, via the GraphQL endpoint directly -----------------
+
+## sha256 of the persisted GraphQL query IMDb's own site uses for the
+## per-title ratings breakdown -- captured from a real browser request by
+## Mark, not guessed. If IMDb changes this query, this hash will start
+## returning errors (a clear, loud failure, not silent garbage) and a fresh
+## one will need to be captured the same way.
+histogram_query_hash <- "c71d563878017cde156ab1bdc06ff541ef95f26aaff95c655a90acde02a20f22"
+
+user_agent_string <- paste(
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+  "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36 Edg/150.0.0.0"
+)
+
+#' Fetch and parse the ratings histogram for one title via IMDb's own
+#' internal GraphQL endpoint, reusing a real, already-authenticated browser
+#' session cookie rather than trying to pass the WAF challenge from scratch.
 #'
 #' @param tconst              IMDb title id, e.g. "tt0111161"
-#' @param wait_secs           seconds to wait after the load event fires,
-#'                            to give any bot-check JS time to finish and
-#'                            (if applicable) re-render the real content.
-#'                            4s is a starting guess, not a verified value --
-#'                            increase it if the smoke test comes back empty.
-#' @param verbose_on_failure  print diagnostics if __NEXT_DATA__ / the
-#'                            histogram can't be found
-fetch_histogram <- function(tconst, wait_secs = 4, verbose_on_failure = TRUE) {
-  url <- paste0("https://www.imdb.com/title/", tconst, "/ratings/")
-  b <- get_chromote_session()
+#' @param verbose_on_failure  print/save diagnostics if the histogram can't
+#'                            be located in the response
+fetch_histogram <- function(tconst, verbose_on_failure = TRUE) {
+  cookie <- get_imdb_cookie()
 
-  b$Page$navigate(url)
-  b$Page$loadEventFired()
-  Sys.sleep(wait_secs)
+  variables_json <- toJSON(list(locale = "en-US", tconst = tconst), auto_unbox = TRUE)
+  extensions_json <- toJSON(
+    list(persistedQuery = list(sha256Hash = histogram_query_hash, version = 1)),
+    auto_unbox = TRUE
+  )
 
-  ## Pull __NEXT_DATA__'s raw JSON text straight out of the live, fully
-  ## rendered DOM (i.e. after any client-side challenge/hydration), rather
-  ## than out of the initial HTTP response body.
-  next_data_text <- b$Runtime$evaluate(
-    "(() => { const el = document.querySelector('script#__NEXT_DATA__'); return el ? el.textContent : null; })()"
-  )$result$value
+  resp <- request("https://caching.graphql.imdb.com/") |>
+    req_url_query(
+      operationName = "TitleFilteredHistogramData",
+      variables = as.character(variables_json),
+      extensions = as.character(extensions_json)
+    ) |>
+    req_headers(
+      `Accept`            = "application/graphql+json, application/json",
+      `Content-Type`       = "application/json",
+      `Origin`             = "https://www.imdb.com",
+      `Referer`            = "https://www.imdb.com/",
+      `X-Imdb-Client-Name` = "imdb-web-next-localized",
+      `X-Imdb-User-Country`  = "US",
+      `X-Imdb-User-Language` = "en-US",
+      `User-Agent`         = user_agent_string,
+      `Cookie`             = cookie
+    ) |>
+    req_error(is_error = \(resp) FALSE) |>  # handle non-2xx ourselves, with diagnostics
+    req_perform()
 
-  if (is.null(next_data_text)) {
+  status <- resp_status(resp)
+  if (status != 200) {
     if (verbose_on_failure) {
-      page_html <- b$Runtime$evaluate("document.documentElement.outerHTML")$result$value
-      page_title <- b$Runtime$evaluate("document.title")$result$value
-      writeLines(or_none(page_html), file.path(debug_dir, paste0(tconst, ".html")), useBytes = TRUE)
+      debug_path <- file.path(debug_dir, paste0(tconst, "_status", status, ".txt"))
+      writeLines(
+        c(paste("HTTP status:", status), "", "Body:", tryCatch(resp_body_string(resp), error = function(e) "(unreadable)")),
+        debug_path
+      )
       message("---- diagnostic for ", tconst, " ----")
-      message("Rendered page <title>: ", or_none(page_title))
-      message("Full rendered HTML saved to ", file.path(debug_dir, paste0(tconst, ".html")),
-              " for manual inspection.")
-      message("If this still looks like a challenge/interstitial page rather than ",
-              "the real ratings page, try increasing wait_secs, or check whether ",
-              "headless Chrome itself is being detected (see notes above run_smoke_test()).")
+      message("HTTP status: ", status, " -- saved to ", debug_path)
+      message("If this is 403/blocked even with the cookie in place, the token may be ",
+              "expired (re-copy it -- see get_imdb_cookie()) or WAF may be binding the ",
+              "token to the browser's TLS fingerprint (see the caveats at the top of ",
+              "this file for the fallback plan).")
     }
-    stop("No __NEXT_DATA__ script found in the rendered page for ", tconst,
-         " -- either still blocked, or the page structure has changed again.")
+    stop("Non-200 response (", status, ") for ", tconst)
   }
 
-  parsed <- fromJSON(next_data_text, simplifyVector = FALSE)
-  hist_node <- find_histogram(parsed)
+  body <- tryCatch(
+    resp_body_json(resp, simplifyVector = FALSE),
+    error = function(e) {
+      if (verbose_on_failure) {
+        debug_path <- file.path(debug_dir, paste0(tconst, "_unparseable.txt"))
+        writeLines(resp_body_string(resp), debug_path)
+        message("Response wasn't valid JSON for ", tconst, " -- raw body saved to ", debug_path)
+      }
+      stop("Could not parse response as JSON for ", tconst, ": ", conditionMessage(e))
+    }
+  )
 
+  hist_node <- find_histogram(body)
   if (is.null(hist_node)) {
-    debug_path <- file.path(debug_dir, paste0(tconst, "_next_data.json"))
-    writeLines(next_data_text, debug_path, useBytes = TRUE)
-    stop("Found __NEXT_DATA__ but could not locate a {rating, voteCount} ",
-         "histogram inside it for ", tconst, " -- IMDb's JSON schema has ",
-         "likely changed again. Raw JSON saved to ", debug_path, " for inspection.")
+    debug_path <- file.path(debug_dir, paste0(tconst, "_response.json"))
+    writeLines(toJSON(body, auto_unbox = TRUE, pretty = TRUE), debug_path)
+    stop("Got a 200 response but could not locate a {rating, voteCount} ",
+         "histogram in it for ", tconst, " -- response saved to ", debug_path,
+         " for inspection. The field names in this GraphQL response may ",
+         "differ from the __NEXT_DATA__ version this was originally written ",
+         "against -- check the saved JSON and adjust looks_like_histogram() ",
+         "if needed.")
   }
 
   map_dfr(hist_node, ~ tibble(rating = as.integer(.x$rating), vote_count = as.integer(.x$voteCount))) |>
@@ -186,11 +227,12 @@ fetch_histogram <- function(tconst, wait_secs = 4, verbose_on_failure = TRUE) {
 
 # ---- polite batch fetch with caching --------------------------------------
 
-## Delay bumped up substantially after today's escalating block (see status
-## note at top of file) -- 1-2s was fine for the empty-body/headers issue,
-## but is far too fast now that a 403 has actually been observed. Increase
-## further if the bare 403 recurs even after a long pause.
-fetch_histogram_cached <- function(tconst, min_delay = 20, max_delay = 40) {
+## This is a small, single GraphQL call rather than a full page load, so it
+## doesn't need the very long delays the chromote/page-load approach did --
+## but keep a real delay anyway. Hammering even a lightweight endpoint at a
+## rate no human session would produce is exactly the kind of pattern that
+## gets a token/session flagged and invalidated.
+fetch_histogram_cached <- function(tconst, min_delay = 3, max_delay = 6) {
   cache_path <- file.path(cache_dir, paste0(tconst, ".rds"))
   if (file.exists(cache_path)) return(readRDS(cache_path))
 
@@ -210,28 +252,14 @@ fetch_histogram_cached <- function(tconst, min_delay = 20, max_delay = 40) {
 }
 
 # ---- smoke test ------------------------------------------------------------
-# Run this on a small, known set BEFORE looping over all 500. If these three
-# don't come back with sensible histograms (roughly monotone-ish counts,
-# summing to something in the right ballpark of numVotes), stop and fix the
-# parser/wait-time rather than firing 500 requests at IMDb.
-#
-# Troubleshooting if the smoke test still fails:
-#   - Increase wait_secs (fetch_histogram_cached doesn't expose it directly;
-#     call fetch_histogram(tconst, wait_secs = 8) by hand to test).
-#   - Check data/raw/debug_html/{tconst}.html -- if it's an interstitial /
-#     "checking your browser" page rather than the real ratings page, Chrome
-#     itself is being detected as headless. Try a non-headless session
-#     instead, e.g. `chromote::default_chromote_object(Chromote$new(headless = FALSE))`
-#     before calling get_chromote_session() -- a visible browser window is
-#     fine for a personal script running on your own machine.
-#   - Confirm Chrome/Chromium is actually installed and discoverable:
-#     `chromote::find_chrome()`. Edge may not be picked up automatically --
-#     if it isn't, install Chrome/Chromium.
+# Run this on a small, known set BEFORE looping over all 500. Read the
+# actual printed output -- don't assume it worked just because no error was
+# thrown. Check: exactly 10 rows (ratings 1-10), vote_count roughly summing
+# to something in the right ballpark of the title's real vote count, no
+# obviously-wrong values.
 
 ## NOTE: double-check these tconsts resolve to the intended titles before
 ## relying on them -- they're written from memory, not looked up live.
-## Swap in whichever 2-3 tconsts you trust once you're running this for
-## real, and read the printed output before trusting it.
 smoke_test_tconsts <- c(
   "tt0111161", # The Shawshank Redemption -- high vote, uncontroversial, unimodal
   "tt2488496", # Star Wars: The Force Awakens -- large fandom, mild polarity

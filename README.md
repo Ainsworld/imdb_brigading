@@ -44,17 +44,25 @@ happened and what it rules out.
   headless Chrome session via `chromote` instead of httr2/rvest, so the
   challenge JS actually executes. The JSON schema itself hasn't changed --
   only the fetch mechanism needed to.
-- **Scraper is currently PAUSED, not working.** The chromote smoke test hit
-  an escalating block: two requests hung indefinitely, the third came back
-  a bare, unbranded `403 Forbidden` (no IMDb page, no challenge script --
-  a flat edge-level deny). Could be short-term IP-level rate limiting from a
-  bursty day of testing (self-resolving), or AWS WAF fingerprinting the
-  automated browser itself (harder, and arguably a different ethical
-  posture than "just needs a browser" -- see `DECISIONS.md`). Plan: wait
-  several hours, retry one title at a time with the now much longer
-  built-in delay (20-40s), and only consider automation-evasion fixes if
-  the bare 403 recurs after that. See the status note at the top of
-  `R/02_scrape_histograms.R` for full detail.
+- The chromote attempt hit an escalating block (two hung requests, then a
+  bare unbranded 403) and was shelved rather than pushed further with
+  automation evasion.
+- **Script 02 was rewritten a third time, and no longer scrapes the HTML
+  page at all.** Mark captured (via Chrome DevTools) the actual GraphQL
+  request IMDb's own site makes for the ratings breakdown: a GET to
+  `https://caching.graphql.imdb.com/` (a separate host from the WAF-gated
+  `www.imdb.com` page delivery), using an Apollo persisted query
+  (`operationName=TitleFilteredHistogramData` + a sha256 query hash) plus
+  his own browser's already-valid session cookie. Script 02 now hits this
+  endpoint directly via httr2 -- no browser, no chromote. This is a
+  materially different thing from the automation-evasion path that was
+  paused before: it reuses a token Mark's own session already legitimately
+  earned, rather than trying to trick the WAF into granting a fresh one to
+  a fake client. See the header comment in `R/02_scrape_histograms.R` and
+  `DECISIONS.md` for the full reasoning and caveats (cookie expiry,
+  possible TLS-fingerprint binding that hasn't been ruled out yet).
+  **Not yet smoke-tested against a live response** -- run `run_smoke_test()`
+  and read the output before trusting it at scale.
 - **Found an alternative pilot data source**: CRAN's `ggplot2movies`
   package ships a `movies` dataset with `r1`-`r10` columns -- an actual
   per-decile vote-share histogram, no scraping required, for ~58,800
@@ -108,11 +116,20 @@ shiny::runApp()   # from the project root, needs data/processed/* to exist
 
 ## Dependencies
 
-`tidyverse`, `chromote` (headless-Chrome scraping -- needs a local Chrome or
-Chromium install; see script 02 for why httr2/rvest weren't enough),
-`jsonlite`, `extraDistr` (Beta-Binomial pmf), `shiny`, `ggrepel`. No
-Stan/brms/CUB package dependency -- all four models are hand-written
-likelihoods (see `DECISIONS.md` for why).
+`tidyverse`, `httr2`, `jsonlite`, `extraDistr` (Beta-Binomial pmf), `shiny`,
+`ggrepel`. `chromote` was tried and shelved (see `DECISIONS.md`) -- no
+longer a dependency. No Stan/brms/CUB package dependency -- all four models
+are hand-written likelihoods (see `DECISIONS.md` for why).
+
+### One-time setup for script 02
+
+Script 02 needs your own IMDb session cookie (it reuses a token your
+browser already legitimately earned, rather than scraping the page). Open
+any imdb.com page, DevTools (F12) > Network > filter "graphql", reload,
+click a request to `caching.graphql.imdb.com`, copy the `cookie` request
+header's value, and save it as the only line in `data/raw/imdb_cookie.txt`
+(gitignored -- never commit this, it contains live auth tokens). Refresh it
+the same way if the scraper starts failing again later.
 
 ## Known gaps / not yet built
 
@@ -123,7 +140,15 @@ likelihoods (see `DECISIONS.md` for why).
 - M1 (CUB) is the plain feeling+uncertainty form, no shelter effect --
   a genuine two-sided shelter extension wasn't implemented (see
   `DECISIONS.md`).
-- Scraper (script 02) has not been smoke-tested against a live IMDb page --
-  do this before running the full 500-title batch. It now uses `chromote`
-  (headless Chrome) specifically because plain HTTP requests are blocked by
-  an AWS WAF JS challenge -- see the header comment in the script.
+- Scraper (script 02) has not been smoke-tested against a live response
+  yet -- do this before running the full 500-title batch. It now calls
+  IMDb's internal GraphQL endpoint directly with a copied session cookie
+  (see "One-time setup" above and the header comment in the script) rather
+  than scraping HTML or driving a browser.
+- Whether AWS WAF binds the session token to the TLS fingerprint of the
+  client that requested it is untested. If httr2 gets blocked even with a
+  valid cookie, that's the likely reason, and the fallback is automating
+  Mark's actual running browser (chromote can attach to an existing
+  Chrome/Edge via `--remote-debugging-port`) rather than a fresh httr2
+  client -- not built, since it's only worth the complexity if the simpler
+  approach fails.

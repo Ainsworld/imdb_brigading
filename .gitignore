@@ -48,6 +48,14 @@ po/*~
 # RStudio Connect folder
 rsconnect/
 
+# Project data (downloaded bulk datasets, cached scrape results, derived
+# outputs) -- not committed, regenerable from the R/ scripts
+/data/
+
+# Personal IMDb session cookie used by R/02_scrape_histograms.R -- contains
+# live session/auth tokens, must never be committed
+imdb_cookie.txt
+
 # fetched data
 raw/
 data/processed/bakeoff_sample_titles.csv
