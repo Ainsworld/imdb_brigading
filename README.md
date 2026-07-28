@@ -61,11 +61,20 @@ happened and what it rules out.
   a fake client. See the header comment in `R/02_scrape_histograms.R` and
   `DECISIONS.md` for the full reasoning and caveats (cookie expiry,
   possible TLS-fingerprint binding that hasn't been ruled out yet).
-  **Confirmed working** by Mark's smoke test. Keep the built-in 3-6s delay
-  between requests rather than going faster -- see the reasoning in
-  `DECISIONS.md` (this session/IP already tripped two escalating blocks
-  earlier today, and the automation "tell" here is the request pattern, not
-  the speed).
+  **Confirmed working** by Mark's smoke test, and by ~250+ clean fetches at
+  the conservative 3-6s pacing during wave 1 -- see `DECISIONS.md` for why
+  that pacing was chosen initially and why wave 2 (below) reasonably speeds
+  it up now that there's real evidence behind it.
+- **Wave 2 added**: `R/01b_wave2_sample.R` draws a further ~1000-title
+  votes-weighted random sample (probability of selection proportional to
+  `numVotes`, sampled without replacement from the full eligible pool minus
+  wave 1's picks) as a complement to wave 1's deliberately-balanced decade
+  stratification. The output CSV is written already shuffled into its
+  final fetch order, so an interrupted fetch run leaves an unbiased random
+  subsample rather than one skewed toward whatever order the file happened
+  to be sorted in. `run_full_batch()` and a new `compile_histograms()`
+  (script 02) were adjusted to support fetching/compiling multiple sample
+  waves without one wave's output silently overwriting another's.
 - **Sample redesigned**: `01_get_title_list.R` now also (a) excludes a
   hand-curated, citation-checked list of known-brigaded titles
   (`reference/known_brigaded_titles.csv`) from the sample entirely, and
@@ -93,6 +102,8 @@ R/
   01_get_title_list.R    -- official bulk datasets -> ~750-title stratified sample
                              (~500 core + ~250 tvEpisode top-up), known-brigaded
                              titles excluded
+  01b_wave2_sample.R      -- a second, ~1000-title votes-weighted random sample
+                             (complements wave 1's deliberately-balanced design)
   02_scrape_histograms.R -- per-title vote histogram via IMDb's internal GraphQL endpoint
   03_fit_models.R         -- M0-M3 model definitions + MLE fitting harness
   04_compare_models.R     -- AIC/BIC win tables, nested LRTs, example overlay plot
@@ -126,6 +137,22 @@ source("R/02_scrape_histograms.R")  # then manually: run_smoke_test() first!
                                      # inspect the printed histograms before
                                      # trusting the parser on all ~750 titles,
                                      # then run_full_batch()
+source("R/01b_wave2_sample.R")      # optional second wave: writes
+                                     # wave2_sample_titles.csv (~1000 titles,
+                                     # votes-weighted random draw, already in
+                                     # its final shuffled fetch order)
+                                     # then: run_full_batch(sample_csv =
+                                     #   "data/processed/wave2_sample_titles.csv",
+                                     #   min_delay = 0.75, max_delay = 1.5)
+                                     # -- faster pacing than wave 1's default,
+                                     # reasonable given wave 1 ran clean; see
+                                     # DECISIONS.md
+compile_histograms(c(               # once whichever waves you've run are
+  "data/processed/bakeoff_sample_titles.csv",   # fetched: assembles the
+  "data/processed/wave2_sample_titles.csv"      # combined analysis-ready
+))                                   # histograms_raw.csv from cache (rerun
+                                     # this any time; it doesn't append, it
+                                     # rebuilds from whatever's cached)
 source("R/03_fit_models.R")         # then: fits <- run_all_titles()
 source("R/04_compare_models.R")     # win tables, LRTs, example overlay
 source("R/06_aggregate_plots.R")    # the smooth-mean vs raw-mean scatter

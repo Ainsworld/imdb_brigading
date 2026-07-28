@@ -232,6 +232,16 @@ fetch_histogram <- function(tconst, verbose_on_failure = TRUE) {
 ## but keep a real delay anyway. Hammering even a lightweight endpoint at a
 ## rate no human session would produce is exactly the kind of pattern that
 ## gets a token/session flagged and invalidated.
+##
+## These defaults (3-6s) are the conservative baseline reasoned through in
+## DECISIONS.md, before there was any real evidence the GraphQL approach
+## would hold up at all. Wave 1 (~250+ fetches at this pace, no blocks) is
+## now real evidence it's stable, which is why wave 2 calls run_full_batch()
+## with faster min_delay/max_delay explicitly (see R/01b_wave2_sample.R and
+## DECISIONS.md) rather than this function's own defaults being changed --
+## keeping the conservative default here means any *new*, unreviewed call
+## site doesn't silently inherit the faster pacing without a deliberate
+## choice.
 fetch_histogram_cached <- function(tconst, min_delay = 3, max_delay = 6) {
   cache_path <- file.path(cache_dir, paste0(tconst, ".rds"))
   if (file.exists(cache_path)) return(readRDS(cache_path))
@@ -276,18 +286,82 @@ run_smoke_test <- function() {
 }
 
 # Uncomment to smoke-test interactively:
-# run_smoke_test()
+run_smoke_test()
 
 # ---- full batch (only run once the smoke test looks right) ----------------
-
-run_full_batch <- function(sample_csv = "data/processed/bakeoff_sample_titles.csv") {
+#
+## `sample_csv` drives both WHICH titles get fetched and in what ORDER --
+## for a randomly-drawn sample (e.g. wave 2, see R/01b_wave2_sample.R) that
+## order should already be randomised in the CSV itself, not re-sorted here,
+## so that a run interrupted partway through still leaves an unbiased random
+## subsample rather than a subsample skewed toward however the CSV happened
+## to be sorted (e.g. by vote count).
+##
+## min_delay/max_delay are exposed here (rather than only living in
+## fetch_histogram_cached's defaults) so a later wave can deliberately choose
+## faster pacing at the call site -- an explicit, visible decision each time,
+## not a silent global change. See DECISIONS.md for the reasoning on when
+## it's actually reasonable to go faster.
+##
+## This function only fetches + caches (each title's result already lands in
+## data/raw/histograms/{tconst}.rds via fetch_histogram_cached) -- it does
+## NOT write the combined histograms_raw.csv itself. With multiple sample
+## waves potentially in flight, always overwriting one fixed output file
+## here would silently clobber earlier waves' compiled results. Call
+## compile_histograms() once you're ready to assemble the analysis-ready
+## file across however many sample CSVs you've fetched.
+run_full_batch <- function(sample_csv = "data/processed/bakeoff_sample_titles.csv",
+                            min_delay = 3, max_delay = 6) {
   titles <- read_csv(sample_csv, show_col_types = FALSE)
 
-  histograms <- map_dfr(titles$tconst, fetch_histogram_cached)
+  histograms <- map_dfr(
+    titles$tconst,
+    ~ fetch_histogram_cached(.x, min_delay = min_delay, max_delay = max_delay)
+  )
 
-  write_csv(histograms, "data/processed/histograms_raw.csv")
-  histograms
+  invisible(histograms)
 }
 
 # Uncomment once ready:
 # histograms <- run_full_batch()
+
+# ---- compiling the analysis-ready file across one or more waves -----------
+#
+## Reads whichever sample CSVs you pass, unions their tconsts (a title
+## fetched via more than one wave's list is only counted once), pulls each
+## one's cached histogram from data/raw/histograms/*.rds, and writes the
+## single combined file 03_fit_models.R and friends expect. Safe to call
+## again after each new wave -- it always rebuilds from the full cache
+## rather than appending, so there's no risk of accumulating duplicates or
+## missing a re-fetched title.
+compile_histograms <- function(
+    sample_csvs = c("data/processed/bakeoff_sample_titles.csv"),
+    out_path = "data/processed/histograms_raw.csv"
+) {
+  all_tconsts <- map(sample_csvs, ~ read_csv(.x, show_col_types = FALSE)$tconst) |>
+    unlist() |>
+    unique()
+
+  cached_paths <- file.path(cache_dir, paste0(all_tconsts, ".rds"))
+  have_cache <- file.exists(cached_paths)
+
+  if (any(!have_cache)) {
+    message(
+      sum(!have_cache), " of ", length(all_tconsts), " titles across ",
+      length(sample_csvs), " sample file(s) have no cached histogram yet -- ",
+      "run_full_batch() on the relevant sample CSV(s) first. Compiling ",
+      "only the ", sum(have_cache), " titles that are already cached."
+    )
+  }
+
+  histograms <- map_dfr(cached_paths[have_cache], readRDS)
+
+  write_csv(histograms, out_path)
+  message("Wrote ", nrow(histograms), " histogram rows for ", sum(have_cache),
+          " titles to ", out_path, ".")
+  invisible(histograms)
+}
+
+# Once every wave you care about has been fetched:
+# compile_histograms(c("data/processed/bakeoff_sample_titles.csv",
+#                       "data/processed/wave2_sample_titles.csv"))

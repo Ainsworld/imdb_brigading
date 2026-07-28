@@ -311,6 +311,70 @@ Kept `fetch_histogram_cached(min_delay = 3, max_delay = 6)` rather than
 tuning it down, and suggested running the ~750-title batch in a couple of
 chunks (cheap given the on-disk cache) rather than one unbroken run.
 
+**Update for wave 2**: that caution was explicitly conditional on not yet
+knowing whether the GraphQL approach would hold up at all. It has --
+~250+ fetches into wave 1 at the 3-6s pace, with no blocks. That's real
+evidence updating the earlier risk assessment, not just impatience, so
+wave 2 asks for faster pacing (0.75-1.5s, passed explicitly at the
+`run_full_batch()` call site -- see `R/01b_wave2_sample.R`) rather than
+literally zero delay. Reasoning for not going all the way to zero: the
+pattern that would flag automation (many sequential single-title lookups
+with no other browsing in between) doesn't go away just because it's
+faster, so there's little real benefit to removing the last second of
+pacing, and it costs nothing to keep it. `fetch_histogram_cached()`'s own
+*default* stayed at 3-6s rather than being changed globally, so any future
+call site that doesn't think about this explicitly still gets the
+conservative behaviour by default.
+
+## Wave 2: votes-weighted random sample
+
+Wave 1's decade-stratified design is deliberate: it makes sure the
+functional-form bake-off sees the full range of "ordinary" rating-shape
+variation, not just whatever recent franchise titles vote-count ranking
+alone would surface. That's the right design for *comparing candidate
+models*, but it's a poor design for the eventual goal of the project (per
+Mark's original brief -- apply the winning form "to thousands of (or even
+all) of the things reviewed to get mass insights") -- deliberately
+oversampling quiet 1950s titles relative to their real prevalence isn't
+representative of IMDb's actual population.
+
+Wave 2 addresses that directly: a probability-proportional-to-votes random
+draw (`dplyr::slice_sample(weight_by = numVotes)`) across the *entire*
+eligible pool (same filters as wave 1 -- non-adult, `min_votes` floor,
+verified known-brigaded titles excluded -- minus whatever wave 1 already
+picked, so it's additive rather than overlapping). No decade stratification
+this time; the point is to mirror IMDb's real, vote-weighted population
+rather than deliberately rebalance it.
+
+**Why fetch order matters here specifically**: wave 1's sample CSV happens
+to be sorted by vote count (an artefact of how it's built, not a design
+choice), so if that fetch had been interrupted partway, whatever was
+fetched so far would have been biased toward the highest-vote titles.
+Wave 2's output CSV is written with an explicit `fetch_order` column
+already shuffled (and shuffled twice, in fact -- `slice_sample()`'s own
+weighted draw plus an extra explicit `slice(sample(n()))` afterward, since
+the fetch-order guarantee mattered enough not to quietly depend on an
+implementation detail of one function). `run_full_batch()` fetches
+whichever CSV it's given in that CSV's existing row order, so an
+interrupted wave-2 run leaves an unbiased random subsample of the full
+intended draw, regardless of when it stops.
+
+**Fixed seed** (`set.seed(20260728)` in `R/01b_wave2_sample.R`): makes the
+draw and its fetch order reproducible across re-runs of the script, rather
+than a fresh, different 1000 titles every time it happens to get re-sourced
+(e.g. after an interruption). Change the seed deliberately if a genuinely
+different draw is wanted.
+
+**Plumbing change this required**: `run_full_batch()` used to hardcode
+writing `data/processed/histograms_raw.csv` on every call -- fine for one
+wave, but a second wave calling it again would have silently overwritten
+wave 1's compiled output (the per-title cache files themselves would have
+been safe, but the combined analysis-ready CSV wouldn't have been). Split
+this into `run_full_batch()` (fetch + cache only) and a new
+`compile_histograms(sample_csvs, out_path)` that rebuilds the combined file
+from the cache for the union of tconsts across however many sample CSVs
+are named, safe to re-run after each new wave.
+
 ## Known-brigaded exclusion list: verification pass
 
 Mark wanted a hand-curated list of titles with well-documented rating
