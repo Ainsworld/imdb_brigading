@@ -132,16 +132,35 @@ explicitly deferred to a later stage once a functional form has won.
 
 ## Sample design
 
-~500 titles (movies + TV episodes mixed), stratified by decade (equal quota
-per year-bin, leftover redistributed to bins with spare titles, capped by
-availability), top-numVotes within each bin. Rationale for stratifying: raw
-vote-count ranking alone would produce a sample dominated by 2010s-2020s
-franchise titles, which is exactly the population most likely to have
-genuine fandom-driven (not necessarily "brigaded") polarity -- stratifying
-by era means the bake-off tests the functional forms against the full range
-of "ordinary" rating-shape variation, not just the highest-polarity modern
-subset. `min_votes = 1000` floor exists so every title has enough data to
-fit a 4-6 parameter model without the fit being pure noise.
+~500 core titles (movie+tvEpisode candidates combined, stratified by decade:
+equal quota per year-bin, leftover redistributed to bins with spare titles,
+capped by availability, top-numVotes within each bin), **plus** a further
+~250-title tvEpisode-only top-up using the same decade-stratification logic.
+Rationale for stratifying: raw vote-count ranking alone would produce a
+sample dominated by 2010s-2020s franchise titles, which is exactly the
+population most likely to have genuine fandom-driven (not necessarily
+"brigaded") polarity -- stratifying by era means the bake-off tests the
+functional forms against the full range of "ordinary" rating-shape
+variation, not just the highest-polarity modern subset. `min_votes = 1000`
+floor exists so every title has enough data to fit a 4-6 parameter model
+without the fit being pure noise.
+
+**Why a separate TV top-up**: the core sample's stratified selection ranks
+movie and tvEpisode candidates together by vote count within each decade
+bin, and individual TV episodes essentially never out-vote movies -- so in
+practice the ~500 core titles end up almost entirely movies despite
+tvEpisode being an eligible type from the start. Mark wanted at least 1/3
+TV representation, so rather than changing the core selection's behaviour
+(and risk re-litigating a sampling design that's already been reasoned
+through), a second, independent stratified draw of ~250 tvEpisode-only
+titles is layered on top (excluding anything already in the core sample),
+giving TV a guaranteed, deliberate share of the combined ~750-title sample
+rather than leaving it to vote-count competition. A `sample_source` column
+(`core` vs `tv_topup`) records which draw each row came from.
+
+Known-brigaded titles (see below) are excluded from the candidate pool
+*before* either draw, so neither the core sample nor the TV top-up can pull
+in a title already flagged as contaminated.
 
 ## Scraping / IMDb Conditions of Use
 
@@ -259,6 +278,131 @@ Real caveats, not glossed over:
   `find_histogram()`'s schema-tolerant search should still find it
   wherever it lands, but this needs a real smoke test, not an assumption.
 
+**Update**: Mark's smoke test confirmed this works. The TLS-fingerprint-binding
+concern above turned out not to matter in practice.
+
+## Request pacing: kept deliberate, didn't try "fast until blocked"
+
+Once the GraphQL approach worked, the natural next question was whether to
+speed up requests for the ~750-title batch. Decided against it, for reasons
+worth recording since "just go fast and back off if blocked" is the more
+obvious instinct:
+
+- The signal that flags automation here isn't really about speed -- ~750
+  sequential requests against ~750 different titles with no other browsing
+  in between is an obviously non-human *pattern* whether it takes 2 minutes
+  or an hour. A short delay's main value is staying under simple
+  per-window rate-count thresholds, not disguising the shape of the
+  traffic.
+- This session had already tripped two escalating blocks earlier the same
+  day (chromote's hang-then-403). Whatever heuristic did that has already
+  seen suspicious activity from this session/IP, so it's a reasonable
+  guess that it's primed to react faster to anything else unusual, not a
+  clean slate to test limits on.
+- Recovery isn't obviously symmetric with slowing down after the fact --
+  the observed pattern that day (hang, hang, then a flat deny) suggests
+  these systems can ratchet up state that a "back off" strategy doesn't
+  cleanly unwind. Given the actual cost of patience here is trivial (~750
+  titles at 3-6s each is well under an hour, for a project with no
+  deadline), and the cost of a bad outcome is re-authenticating or a
+  harder block, this wasn't judged a close call.
+
+Kept `fetch_histogram_cached(min_delay = 3, max_delay = 6)` rather than
+tuning it down, and suggested running the ~750-title batch in a couple of
+chunks (cheap given the on-disk cache) rather than one unbroken run.
+
+## Known-brigaded exclusion list: verification pass
+
+Mark wanted a hand-curated list of titles with well-documented rating
+manipulation, to exclude from the core bake-off sample so it isn't seeded
+with titles already known to have a contaminated vote history. He supplied
+research from Gemini as a starting point. That research was **not** taken
+at face value -- it had the hallmarks of unverified LLM output (bare
+"Reddit"/"Fandom"/"MovieWeb" citation stubs with no real links, some claims
+reading as forum folklore rather than documented fact), and Mark's own
+standing preference is for verified citations and direct quotes on
+empirical claims. Each claim was checked against real, independent press
+coverage (and, for the one academic-paper claim, the actual paper) before
+anything was treated as fact.
+
+**What checked out** (real, independently corroborated by multiple
+mainstream sources, now in `reference/known_brigaded_titles.csv` with
+`confidence = verified`): Captain Marvel (2019), The Little Mermaid (2023),
+Sadak 2 (2020), Star Wars: The Last Jedi (2017), Snow White (2025), The
+Lord of the Rings: The Rings of Power (2022, whole series), The Acolyte
+(2024, whole series), She-Hulk: Attorney at Law (2022, whole series -- a
+genuinely textbook bimodal case: 44.1% of votes at 1/10 *and* 44.4% at
+10/10 simultaneously), The Last of Us S1E3 "Long Long Time" (2023, ~211k
+votes vs a few tens of thousands on neighbouring episodes), and Game of
+Thrones S8E6 "The Iron Throne" (2019, rated 4.4 vs a 9.1 combined average
+for the previous seven seasons).
+
+**Kept but flagged `contested`, NOT auto-excluded**: the Dark Knight (2008)
+/ Godfather (1972) "vote war" story. Real evidence exists (Godfather's
+1-star share moved from 6.1% to 6.4% around The Dark Knight's release) but
+it's small and the sourcing itself calls it "subtle" -- a different
+category of evidence from the verified entries above. `01_get_title_list.R`
+only excludes `confidence == "verified"` rows by default; these two stay in
+the reference file as a flagged judgement call rather than silently
+affecting the sample either way.
+
+**Dropped entirely** (couldn't find independent corroboration, treated as
+unverified rather than included on Gemini's say-so): the "Breaking Bad
+Ozymandias defends its 10.0 by brigading challengers" story, Attack on
+Titan episode brigading, the Turkish film *Kod Adı: K.O.Z.*, the Polish
+film *Gerek* / "The Cost of Deception", and the Gintama/anime-rivalry
+brigading claims. None of these are necessarily false -- they just
+couldn't be substantiated in the time available, and "a claim I couldn't
+verify" is a materially different thing from "a claim that's false."
+
+**Excluded on a different basis**: United Passions (2014). The IMDb rating
+(~2.1/10) and terrible reception are real, but critics agreed with the
+audience here (0% on Rotten Tomatoes, a Metacritic score of 1) -- this
+looks like a genuinely, uniformly bad film rather than a case of two
+opposed voting populations distorting an otherwise-normal consensus. It
+doesn't fit what this project's exclusion list is *for* (contamination of
+an otherwise-plausible distribution), so it was left out rather than
+force-fit in.
+
+**The one claim that turned out to be fabricated**: Gemini's research
+specifically attributed a finding to a named academic paper -- that a 2025
+PLOS ONE Taskmaster UK study found Series 18 (featuring Rosie Jones) was
+the show's lowest-rated season (~7.2 vs a ~8.0 baseline) due to ableist
+brigading, and gave a specific statistic (R² ≈ 0.017) as if it came from
+that analysis. Fetching the actual paper (Silver, *PLOS ONE* 2025,
+doi:10.1371/journal.pone.0331064) confirmed the R² = 0.017 figure is real
+-- but it's the correlation between game-mechanic scoring dynamics and
+IMDb rating across the *whole show*, not anything specific to Series 18.
+The paper's own abstract states its data covers "Taskmaster UK
+(2015–2023)" -- Series 18 aired September–November 2024, so it structurally
+cannot be part of that dataset. Searching the full fetched paper text for
+"Rosie" or "Series 18" returned zero matches. Gemini appears to have welded
+a real number from a real paper onto an unrelated, invented claim about
+what that paper found.
+
+The underlying harassment of Rosie Jones is real and well-documented
+independently (Alex Horne, the show's creator, is on record in multiple
+outlets calling abuse directed at her "really disgusting" after her Series
+18 casting was announced) -- but whether that translated into a measurable
+IMDb rating effect for Series 18 specifically was **not** found in any
+source checked. This is now flagged in the reference file's notes as
+unverified rather than included in the exclusion list, with a suggestion
+to check it directly: the scraper works now, so pulling Series 18's actual
+episode histograms and comparing to other series is a real test rather
+than a research question.
+
+**Mechanism**: exclusion entries are resolved to real `tconst`s inside
+`01_get_title_list.R` by joining against the official bulk datasets
+(`title.basics` for movies/series, `title.episode` for specific episodes
+by season/episode number), not by hardcoding IDs that could easily be
+wrong. The only IDs trusted directly (via a pre-filled `known_tconst`
+column) are ones confirmed from a live source during this verification
+pass: Captain Marvel (tt4154664, which also happens to be the exact title
+Mark's captured GraphQL request used), Sadak 2 (tt7886848), and Game of
+Thrones S8E6 (tt6027920). Any reference-file entry that fails to resolve
+prints a warning and excludes nothing (rather than erroring or guessing) --
+read the console output after running script 01.
+
 ## Open questions for whoever picks this up next
 
 1. Does the bake-off actually show M3 beating M2 on BIC (not just AIC) --
@@ -272,3 +416,15 @@ Real caveats, not glossed over:
 3. Build M4 (pooled/hierarchical) once (1) has an answer -- that's the
    stage where "how unusual is this title" becomes a defensible claim
    rather than a per-title artefact of prior choice.
+4. Worth actually pulling Taskmaster UK Series 18's episode histograms
+   (now that the scraper works) and comparing to the other 17 series --
+   the underlying Rosie Jones harassment is real and well-documented, but
+   whether it shows up as a measurable rating-shape effect for that series
+   specifically was asserted by Gemini's research and could not be
+   verified from any source checked (see the exclusion-list verification
+   section above). This is a genuine empirical question this project can
+   now actually answer rather than take on faith either way.
+5. The known-brigaded reference list is a first pass, not a final one --
+   several claims were dropped for lack of verification rather than
+   confirmed false (see above). Worth revisiting/expanding as more cases
+   surface, rather than treating the current list as complete.

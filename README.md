@@ -61,8 +61,20 @@ happened and what it rules out.
   a fake client. See the header comment in `R/02_scrape_histograms.R` and
   `DECISIONS.md` for the full reasoning and caveats (cookie expiry,
   possible TLS-fingerprint binding that hasn't been ruled out yet).
-  **Not yet smoke-tested against a live response** -- run `run_smoke_test()`
-  and read the output before trusting it at scale.
+  **Confirmed working** by Mark's smoke test. Keep the built-in 3-6s delay
+  between requests rather than going faster -- see the reasoning in
+  `DECISIONS.md` (this session/IP already tripped two escalating blocks
+  earlier today, and the automation "tell" here is the request pattern, not
+  the speed).
+- **Sample redesigned**: `01_get_title_list.R` now also (a) excludes a
+  hand-curated, citation-checked list of known-brigaded titles
+  (`reference/known_brigaded_titles.csv`) from the sample entirely, and
+  (b) adds a decade-stratified ~250-title tvEpisode-only top-up on top of
+  the original ~500 (which in practice was almost all movies), so TV ends
+  up a deliberate ~1/3 of the combined ~750-title sample. See
+  `DECISIONS.md` for the verification pass on the brigading claims
+  (several from the initial research were dropped or flagged as unverified
+  rather than trusted as-is).
 - **Found an alternative pilot data source**: CRAN's `ggplot2movies`
   package ships a `movies` dataset with `r1`-`r10` columns -- an actual
   per-decile vote-share histogram, no scraping required, for ~58,800
@@ -78,14 +90,20 @@ happened and what it rules out.
 
 ```
 R/
-  01_get_title_list.R    -- official bulk datasets -> ~500-title stratified sample
-  02_scrape_histograms.R -- per-title vote histogram via /ratings/ subpage
+  01_get_title_list.R    -- official bulk datasets -> ~750-title stratified sample
+                             (~500 core + ~250 tvEpisode top-up), known-brigaded
+                             titles excluded
+  02_scrape_histograms.R -- per-title vote histogram via IMDb's internal GraphQL endpoint
   03_fit_models.R         -- M0-M3 model definitions + MLE fitting harness
   04_compare_models.R     -- AIC/BIC win tables, nested LRTs, example overlay plot
   05_visualise.R          -- plot_title_fit(), title_param_table(), data loader
   06_aggregate_plots.R    -- smooth-mean vs. raw-mean scatterplot across the sample
 app.R                     -- Shiny browser: pick a title, see all 4 fits + params
 report.qmd                -- Quarto write-up, sources the above
+reference/
+  known_brigaded_titles.csv -- hand-curated, citation-checked exclusion list
+                                (tracked in git -- this is curated reference
+                                content, not regenerable derived data)
 data/
   raw/        -- downloaded IMDb bulk datasets + cached per-title histograms
   processed/  -- sample list, fitted results, plots, csvs (all derived, not
@@ -97,10 +115,16 @@ data/
 In order, from the project root, in a fresh R session:
 
 ```r
-source("R/01_get_title_list.R")     # ~1-2 min, downloads ~250MB total
+source("R/01_get_title_list.R")     # ~1-2 min, downloads ~250MB total; also
+                                     # downloads title.episode.tsv.gz now.
+                                     # Watch the console for any "no match"/
+                                     # "ambiguous match" warnings from the
+                                     # known-brigaded exclusion step -- an
+                                     # unresolved entry silently excludes
+                                     # nothing rather than erroring.
 source("R/02_scrape_histograms.R")  # then manually: run_smoke_test() first!
                                      # inspect the printed histograms before
-                                     # trusting the parser on all 500 titles,
+                                     # trusting the parser on all ~750 titles,
                                      # then run_full_batch()
 source("R/03_fit_models.R")         # then: fits <- run_all_titles()
 source("R/04_compare_models.R")     # win tables, LRTs, example overlay
@@ -140,15 +164,18 @@ the same way if the scraper starts failing again later.
 - M1 (CUB) is the plain feeling+uncertainty form, no shelter effect --
   a genuine two-sided shelter extension wasn't implemented (see
   `DECISIONS.md`).
-- Scraper (script 02) has not been smoke-tested against a live response
-  yet -- do this before running the full 500-title batch. It now calls
-  IMDb's internal GraphQL endpoint directly with a copied session cookie
-  (see "One-time setup" above and the header comment in the script) rather
-  than scraping HTML or driving a browser.
-- Whether AWS WAF binds the session token to the TLS fingerprint of the
-  client that requested it is untested. If httr2 gets blocked even with a
-  valid cookie, that's the likely reason, and the fallback is automating
-  Mark's actual running browser (chromote can attach to an existing
-  Chrome/Edge via `--remote-debugging-port`) rather than a fresh httr2
-  client -- not built, since it's only worth the complexity if the simpler
-  approach fails.
+- Scraper (script 02) is confirmed working against a live response (Mark's
+  smoke test). Whether AWS WAF binds the session token to the TLS
+  fingerprint of the client that requested it was a real open question
+  before that test but is now moot in practice -- it clearly isn't blocking
+  this. Still worth remembering the cookie will expire eventually (see
+  "One-time setup" above).
+- The known-brigaded exclusion list (`reference/known_brigaded_titles.csv`)
+  is deliberately conservative: several claims from the initial research
+  pass were dropped entirely (unverifiable / likely folklore) or kept but
+  marked `contested` and NOT auto-excluded (weak/small evidence) -- see
+  `DECISIONS.md` for the full verification writeup, including one claim
+  (Taskmaster series 18 / Rosie Jones being covered by a specific academic
+  paper) that turned out to be a fabricated attribution once the actual
+  paper was checked. Worth revisiting/expanding this list over time rather
+  than treating it as final.
