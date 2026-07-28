@@ -41,6 +41,7 @@
 
 library(tidyverse)
 library(extraDistr)  # dbbinom()
+source("R/00_db.R")
 
 m <- 10L        # number of rating categories
 size <- m - 1L  # Beta-Binomial size parameter (ratings 1..10 <-> 0..9)
@@ -208,8 +209,15 @@ fit_all_models <- function(counts, tconst, n_votes) {
 
 # ---- batch runner --------------------------------------------------------
 
-run_all_titles <- function(histograms_csv = "data/processed/histograms_raw.csv") {
-  histograms <- read_csv(histograms_csv, show_col_types = FALSE)
+## Reads every fetched histogram from the DuckDB warehouse (00_db.R) as it
+## stood at the last rehydrate_db() call -- NOT a live view of the .rds
+## cache files themselves (that's read_all_cached_histograms(), 00_files.R).
+## Call rehydrate_db() explicitly first if you've fetched more titles (wave
+## 1, wave 2, fetch_missing()) since the last rehydrate -- this function
+## deliberately doesn't do that for you, so a warehouse refresh is always a
+## visible, separate step, not a side effect of fitting models.
+run_all_titles <- function() {
+  histograms <- db_read_histograms()
 
   by_title <- histograms |>
     complete(tconst, rating = 1:10, fill = list(vote_count = 0)) |>
@@ -234,5 +242,5 @@ run_all_titles <- function(histograms_csv = "data/processed/histograms_raw.csv")
   results
 }
 
-# Uncomment once histograms_raw.csv exists (script 02):
+# Uncomment once script 02 has fetched at least some histograms into the DB:
 # fits <- run_all_titles()

@@ -65,16 +65,42 @@ happened and what it rules out.
   the conservative 3-6s pacing during wave 1 -- see `DECISIONS.md` for why
   that pacing was chosen initially and why wave 2 (below) reasonably speeds
   it up now that there's real evidence behind it.
-- **Wave 2 added**: `R/01b_wave2_sample.R` draws a further ~1000-title
-  votes-weighted random sample (probability of selection proportional to
-  `numVotes`, sampled without replacement from the full eligible pool minus
-  wave 1's picks) as a complement to wave 1's deliberately-balanced decade
-  stratification. The output CSV is written already shuffled into its
-  final fetch order, so an interrupted fetch run leaves an unbiased random
-  subsample rather than one skewed toward whatever order the file happened
-  to be sorted in. `run_full_batch()` and a new `compile_histograms()`
-  (script 02) were adjusted to support fetching/compiling multiple sample
-  waves without one wave's output silently overwriting another's.
+- **Wave 2 added**: `R/01b_wave2_sample.R` draws a further votes-weighted
+  random sample (probability of selection proportional to `numVotes`,
+  sampled without replacement from the full eligible pool minus whatever's
+  already been drawn) as a complement to wave 1's deliberately-balanced
+  decade stratification. The output CSV is written already shuffled into
+  its final fetch order, so an interrupted fetch run leaves an unbiased
+  random subsample rather than one skewed toward whatever order the file
+  happened to be sorted in.
+- **Operational files and the DuckDB warehouse are now deliberately
+  separate** (Mark's "Schroders standard": operational store and data
+  warehouse are two thoroughly distinct steps, never one system doing
+  both jobs). Concretely:
+  - Title selection (01, 01b) and scraping (02) touch **only plain
+    files** -- `data/processed/*sample_titles*.csv` (any file matching
+    that naming convention, no registration needed) and one
+    `data/raw/histograms/{tconst}.rds` per attempted fetch. Neither script
+    imports or calls anything in `R/00_db.R`; `R/00_files.R` is their
+    entire shared vocabulary (`read_all_sample_titles()`,
+    `histogram_is_cached()`, `titles_missing_histograms_from_files()`).
+  - `data/imdb_polarisation.duckdb` (`R/00_db.R`) is a disposable,
+    rebuildable-from-files **copy for analysis to query** -- joins,
+    aggregates, dbplyr. `rehydrate_db()` drops and recreates both tables
+    from whatever's currently on disk; nothing incrementally upserts
+    into it. You can delete the `.duckdb` file at any point and get it
+    back exactly by calling `rehydrate_db()` again.
+  - This is what makes "add another couple of thousand titles later"
+    smooth: write a new `*sample_titles*.csv` (excluding
+    `read_all_sample_titles()`), call `fetch_missing()` (script 02) to
+    top up the `.rds` cache, then call `rehydrate_db()` once, explicitly,
+    when you're ready for analysis to see it. No wave-tracking, no
+    upsert logic, no shared-connection concurrency to worry about on the
+    scraping side at all.
+  - This supersedes an earlier, short-lived design (scraping upserting
+    straight into DuckDB) that turned out to still be too tightly
+    coupled -- see `DECISIONS.md` for both the earlier version and why
+    it was replaced.
 - **Sample redesigned**: `01_get_title_list.R` now also (a) excludes a
   hand-curated, citation-checked list of known-brigaded titles
   (`reference/known_brigaded_titles.csv`) from the sample entirely, and
@@ -99,13 +125,28 @@ happened and what it rules out.
 
 ```
 R/
+  00_files.R              -- OPERATIONAL layer: read_all_sample_titles(),
+                             histogram_cache_path()/histogram_is_cached(),
+                             titles_missing_histograms_from_files(). No
+                             database dependency at all -- plain files only.
+  00_db.R                 -- WAREHOUSE layer: rehydrate_db() rebuilds
+                             data/imdb_polarisation.duckdb from scratch from
+                             00_files.R's files; db_read_titles()/
+                             db_read_histograms() for analysis to query.
   01_get_title_list.R    -- official bulk datasets -> ~750-title stratified sample
                              (~500 core + ~250 tvEpisode top-up), known-brigaded
-                             titles excluded
-  01b_wave2_sample.R      -- a second, ~1000-title votes-weighted random sample
-                             (complements wave 1's deliberately-balanced design)
-  02_scrape_histograms.R -- per-title vote histogram via IMDb's internal GraphQL endpoint
-  03_fit_models.R         -- M0-M3 model definitions + MLE fitting harness
+                             titles excluded; writes a *sample_titles*.csv,
+                             nothing else (no DB touch)
+  01b_wave2_sample.R      -- a second, votes-weighted random sample (complements
+                             wave 1's deliberately-balanced design); writes a
+                             *sample_titles*.csv, nothing else
+  02_scrape_histograms.R -- per-title vote histogram via IMDb's internal GraphQL
+                             endpoint; caches one .rds per tconst;
+                             fetch_missing() fetches whatever's pending across
+                             every sample CSV on disk, regardless of which wave
+                             added it -- purely file-vs-file, no DB involved
+  03_fit_models.R         -- M0-M3 model definitions + MLE fitting harness;
+                             reads from the warehouse (db_read_histograms())
   04_compare_models.R     -- AIC/BIC win tables, nested LRTs, example overlay plot
   05_visualise.R          -- plot_title_fit(), title_param_table(), data loader
   06_aggregate_plots.R    -- smooth-mean vs. raw-mean scatterplot across the sample
@@ -116,9 +157,16 @@ reference/
                                 (tracked in git -- this is curated reference
                                 content, not regenerable derived data)
 data/
-  raw/        -- downloaded IMDb bulk datasets + cached per-title histograms
-  processed/  -- sample list, fitted results, plots, csvs (all derived, not
-                 committed -- see .gitignore)
+  imdb_polarisation.duckdb -- disposable warehouse copy, gitignored, rebuilt
+                               from scratch on every rehydrate_db() call --
+                               never itself a source of truth
+  raw/histograms/*.rds     -- the actual per-title histogram cache (operational
+                               source of truth -- one file per attempted fetch)
+  processed/*sample_titles*.csv -- the actual title-sample records (operational
+                               source of truth, one CSV per wave, matched by
+                               naming convention, not registered anywhere)
+  processed/               -- also holds fitted results, plots (derived, not
+                               committed -- see .gitignore)
 ```
 
 ## How to run
@@ -132,28 +180,44 @@ source("R/01_get_title_list.R")     # ~1-2 min, downloads ~250MB total; also
                                      # "ambiguous match" warnings from the
                                      # known-brigaded exclusion step -- an
                                      # unresolved entry silently excludes
-                                     # nothing rather than erroring.
+                                     # nothing rather than erroring. Writes
+                                     # data/processed/bakeoff_sample_titles.csv
+                                     # -- no database touched here at all.
 source("R/02_scrape_histograms.R")  # then manually: run_smoke_test() first!
                                      # inspect the printed histograms before
-                                     # trusting the parser on all ~750 titles,
-                                     # then run_full_batch()
-source("R/01b_wave2_sample.R")      # optional second wave: writes
-                                     # wave2_sample_titles.csv (~1000 titles,
-                                     # votes-weighted random draw, already in
-                                     # its final shuffled fetch order)
-                                     # then: run_full_batch(sample_csv =
+                                     # trusting the parser at scale, then
+                                     # run_full_batch() (each result lands as
+                                     # its own .rds file in
+                                     # data/raw/histograms/ -- no DB, no
+                                     # compile step)
+source("R/01b_wave2_sample.R")      # optional second wave: a votes-weighted
+                                     # random draw, excluding every tconst in
+                                     # every *sample_titles*.csv already on
+                                     # disk, written already in its final
+                                     # shuffled fetch order; then
+                                     # run_full_batch(sample_csv =
                                      #   "data/processed/wave2_sample_titles.csv",
                                      #   min_delay = 0.75, max_delay = 1.5)
                                      # -- faster pacing than wave 1's default,
                                      # reasonable given wave 1 ran clean; see
                                      # DECISIONS.md
-compile_histograms(c(               # once whichever waves you've run are
-  "data/processed/bakeoff_sample_titles.csv",   # fetched: assembles the
-  "data/processed/wave2_sample_titles.csv"      # combined analysis-ready
-))                                   # histograms_raw.csv from cache (rerun
-                                     # this any time; it doesn't append, it
-                                     # rebuilds from whatever's cached)
-source("R/03_fit_models.R")         # then: fits <- run_all_titles()
+# fetch_missing()                   # the general "I added more titles, go
+                                     # fetch whatever's pending" entry point
+                                     # for wave 3+ / ad-hoc top-ups later --
+                                     # write a new *sample_titles*.csv
+                                     # (excluding read_all_sample_titles())
+                                     # and call this; purely file-vs-file,
+                                     # no database involved
+rehydrate_db()                      # R/00_db.R -- the ONE explicit step that
+                                     # builds/refreshes the DuckDB warehouse
+                                     # from every sample CSV + cached
+                                     # histogram currently on disk. Nothing
+                                     # above does this automatically -- run
+                                     # it yourself, whenever you want
+                                     # analysis to see the latest fetches.
+source("R/03_fit_models.R")         # then: fits <- run_all_titles() --
+                                     # reads from the warehouse as of the
+                                     # last rehydrate_db() call
 source("R/04_compare_models.R")     # win tables, LRTs, example overlay
 source("R/06_aggregate_plots.R")    # the smooth-mean vs raw-mean scatter
 ```
@@ -167,10 +231,11 @@ shiny::runApp()   # from the project root, needs data/processed/* to exist
 
 ## Dependencies
 
-`tidyverse`, `httr2`, `jsonlite`, `extraDistr` (Beta-Binomial pmf), `shiny`,
-`ggrepel`. `chromote` was tried and shelved (see `DECISIONS.md`) -- no
-longer a dependency. No Stan/brms/CUB package dependency -- all four models
-are hand-written likelihoods (see `DECISIONS.md` for why).
+`tidyverse`, `httr2`, `jsonlite`, `DBI`, `duckdb`, `extraDistr`
+(Beta-Binomial pmf), `shiny`, `ggrepel`. `chromote` was tried and shelved
+(see `DECISIONS.md`) -- no longer a dependency. No Stan/brms/CUB package
+dependency -- all four models are hand-written likelihoods (see
+`DECISIONS.md` for why).
 
 ### One-time setup for script 02
 
@@ -206,3 +271,12 @@ the same way if the scraper starts failing again later.
   paper) that turned out to be a fabricated attribution once the actual
   paper was checked. Worth revisiting/expanding this list over time rather
   than treating it as final.
+- `rehydrate_db()` does a full drop-and-recreate of both DuckDB tables from
+  every file on disk, every time it's called -- fine at this project's
+  scale (thousands of rows) but a full re-read+rewrite, not an incremental
+  update. If that stops being cheap enough, the fix is filtering to files
+  newer than the database's own mtime rather than rebuilding wholesale --
+  not built pre-emptively since it's only worth the complexity once the
+  simple version actually becomes slow. Scraping itself no longer touches
+  DuckDB at all, so the earlier concern about per-title connection
+  overhead during fetching is moot.

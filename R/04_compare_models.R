@@ -17,10 +17,14 @@
 ##      and (2) if a model wins on paper but visibly misses the shape.
 
 library(tidyverse)
+source("R/00_db.R")
 source("R/03_fit_models.R")  # for bb_pmf(), cub_pmf(), softmax3(), fitted_probs()
 
+## Reads from the DuckDB warehouse as of the last rehydrate_db() call, not
+## live from disk -- run rehydrate_db() first if you've fetched more titles
+## since then (see 00_db.R / 00_files.R).
 fits <- readRDS("data/processed/model_fits_full.rds")
-titles <- read_csv("data/processed/bakeoff_sample_titles.csv", show_col_types = FALSE)
+titles <- db_read_titles()
 
 # ---- 1. win-rate tables ----------------------------------------------------
 
@@ -83,7 +87,7 @@ example_tconsts <- titles |>
   ungroup() |>
   pull(tconst)
 
-histograms_raw <- read_csv("data/processed/histograms_raw.csv", show_col_types = FALSE) |>
+histograms_raw <- db_read_histograms() |>
   complete(tconst, rating = 1:10, fill = list(vote_count = 0))
 
 plot_data <- fits |>

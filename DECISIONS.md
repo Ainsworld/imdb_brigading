@@ -365,15 +365,195 @@ than a fresh, different 1000 titles every time it happens to get re-sourced
 (e.g. after an interruption). Change the seed deliberately if a genuinely
 different draw is wanted.
 
-**Plumbing change this required**: `run_full_batch()` used to hardcode
+**Plumbing change this required** (superseded by the DuckDB migration
+below, kept here for the history): `run_full_batch()` used to hardcode
 writing `data/processed/histograms_raw.csv` on every call -- fine for one
 wave, but a second wave calling it again would have silently overwritten
 wave 1's compiled output (the per-title cache files themselves would have
-been safe, but the combined analysis-ready CSV wouldn't have been). Split
-this into `run_full_batch()` (fetch + cache only) and a new
-`compile_histograms(sample_csvs, out_path)` that rebuilds the combined file
-from the cache for the union of tconsts across however many sample CSVs
-are named, safe to re-run after each new wave.
+been safe, but the combined analysis-ready CSV wouldn't have been). First
+fix was splitting this into `run_full_batch()` (fetch + cache only) and a
+`compile_histograms(sample_csvs, out_path)` that rebuilt the combined file
+from the cache. That fix worked, but Mark pointed out (correctly) that it
+was still clunky: every new wave meant a new CSV, and remembering to widen
+the `compile_histograms()` call to include it. Replaced by the database
+approach below, which removes the compile step (and the wave-CSV
+bookkeeping) entirely.
+
+## Storage layer, round 1: CSVs + per-title `.rds` cache -> shared DuckDB store
+
+**Superseded by the next section** (files vs. warehouse) -- kept here for
+the history, since it's a real intermediate step and the reasoning that
+led past it matters. The short version of why it didn't survive: it moved
+scraping from writing files to upserting into DuckDB directly, which
+solved the original "clunky compile step" complaint but replaced it with
+a *different* coupling -- scraping now had to know about the database at
+all, and every fetch touched it. Mark's next request (below) was that even
+this was too tight: scraping should touch only files, full stop, with a
+wholly separate rebuild step for anything that wants to query it.
+
+Mark's framing of the problem was exactly right and worth recording
+verbatim-in-spirit: scraping (01/01b/02) and analysis (03-06/app.R) should
+be *loosely coupled* -- scraping's job is "make sure the data for these
+titles exists somewhere," analysis's job is "read whatever data exists,"
+and neither should need to know about the other's internal bookkeeping
+(which wave a title came from, which CSV to read, whether a compile step
+has been re-run recently). The CSV-per-wave + `.rds`-per-title-cache +
+manual `compile_histograms()` design got the mechanics right but not that
+property: adding titles later meant a new numbered script, a new CSV, and
+remembering to widen the compile call -- friction that would only grow
+with more waves.
+
+**What changed** (`R/00_db.R`, new): a single DuckDB file
+(`data/imdb_polarisation.duckdb`) with two tables --
+`titles` (tconst PRIMARY KEY, plus the sample metadata: titleType, year,
+genres, votes, which `sample_source` added it, when) and `histograms`
+(tconst + rating 1-10 + vote_count, PRIMARY KEY on tconst+rating). Upserts
+throughout (`INSERT OR REPLACE`), so re-running any step is always safe.
+
+- `01_get_title_list.R` and `01b_wave2_sample.R` upsert their sample rows
+  into `titles` (still also writing a CSV, kept as a human-readable
+  snapshot of that run -- but it's no longer what anything *reads*).
+- `02_scrape_histograms.R`'s `fetch_histogram_cached()` now checks
+  `histograms` for an existing 10-row set instead of a `.rds` file, and
+  upserts there instead of `saveRDS()`. New `fetch_missing()` is the
+  general "fetch whatever's pending" entry point: it asks the database
+  directly for tconsts in `titles` without a full histogram yet --
+  regardless of which script or wave put them there -- shuffles the order,
+  and fetches. Adding "another couple of thousand titles" later is now:
+  draw more rows into `titles` (excluding `db_read_titles()`, so no
+  overlap with anything already drawn by *any* prior wave), call
+  `fetch_missing()`. No new numbered script required, no wave to name.
+- `03_fit_models.R`, `04_compare_models.R`, and `05_visualise.R`'s
+  `load_bakeoff_data()` (shared by 06 and `app.R`) all read `titles` and
+  `histograms` straight from the database now, rather than fixed CSV
+  paths -- so they automatically reflect however many waves have been
+  fetched by the time they're run, with no path to update.
+- `compile_histograms()` is gone -- there's nothing to compile. The
+  database *is* the compiled state at all times.
+
+**Migration**: wave 1 and the start of wave 2 were fetched before this
+existed, as CSVs + `.rds` files. `migrate_existing_titles()`
+(`01_get_title_list.R`) and `migrate_existing_cache()`
+(`02_scrape_histograms.R`) backfill the database from whatever's already
+on disk -- both upsert-based, safe to re-run, and meant to be run once
+each rather than as part of the normal pipeline.
+
+**Why DuckDB specifically, not SQLite**: matches the earlier
+recommendation for the ~200MB bulk TSVs (before this refactor, that
+recommendation had been made but not acted on). Worth being honest about
+a real trade-off here: this store's *write* pattern -- small, frequent,
+single-row-ish upserts during scraping -- is more classically SQLite's
+territory than DuckDB's (DuckDB is columnar/OLAP-oriented; SQLite is the
+usual choice for exactly this kind of incremental transactional write).
+At this project's scale (low thousands of rows, one writer, no
+concurrent access) that distinction is a non-issue in practice, and
+DuckDB's read-side benefits (native TSV reading for the bulk datasets,
+dbplyr/lazy-query integration for the *analysis* side, which really is
+OLAP-shaped -- joins and aggregates across the whole sample) outweigh the
+purist argument for SQLite here.
+
+**Untested**: `fetch_histogram_cached()` opens and closes a fresh DuckDB
+connection on every call via `with_db()` (twice per title needing a
+fetch -- once to check, once to write). This is correct but hasn't been
+checked for performance or Windows file-locking behaviour at the scale of
+thousands of calls in a row. If that turns out to be slow or flaky, the
+fix is threading a single open connection through a whole batch run
+(`run_full_batch()`/`fetch_missing()` opening one connection and passing
+it down) rather than reconnecting per title -- deliberately not built
+that way pre-emptively, since the simpler per-call version is correct and
+it's not worth the added complexity unless it actually causes a problem.
+
+## Storage layer, round 2: operational files vs. data warehouse (the Schroders standard)
+
+After round 1 (above) was working, Mark asked directly: "Weren't we going
+to be using duckdb?... I assume the pattern to adopt would be something
+that puts info into the db from what's in the compiled files from running
+01 and 02, i.e. have a pretty loose coupling between the scraping and the
+analysis." That framing -- scraping produces files, a separate step loads
+files into the DB -- is *not* what round 1 actually built: round 1 had
+scraping upsert straight into DuckDB, no files-then-load step at all. So
+even though round 1 removed the old compile-step clunkiness, it introduced
+a new, tighter coupling: `fetch_histogram_cached()` had to import
+`00_db.R` and touch the database on every single call.
+
+Mark's follow-up made the intended design explicit, and it's worth quoting
+because it's the actual spec this section implements:
+
+> "I would rather we keep the coupling even looser. Scraping and fetching
+> operates by getting and saving files. Separately, there's a process to
+> 'rehydrate' the database from the files, which powers analysis. The
+> files are like the 'operational database' and duckdb is like the data
+> warehouse. This was our standard practice at Schroders, to think of the
+> two steps as being thoroughly distinct."
+
+**What changed, concretely:**
+
+- **`R/00_files.R` (new)** is now the entire operational layer, and the
+  only thing 01/01b/02 depend on. It defines what "known titles" and
+  "cached histograms" mean purely in terms of files on disk:
+  `read_all_sample_titles()` (every `data/processed/*sample_titles*.csv`,
+  matched by naming convention, row-bound and de-duplicated on `tconst`),
+  `histogram_cache_path()`/`histogram_is_cached()` (one
+  `data/raw/histograms/{tconst}.rds` per attempted fetch), and
+  `titles_missing_histograms_from_files()` (a pure file-vs-file diff:
+  every tconst in every sample CSV that doesn't yet have a cache file).
+- **`01_get_title_list.R` / `01b_wave2_sample.R`**: no longer import
+  `00_db.R` at all. They write a `*sample_titles*.csv` and stop -- no
+  upsert, no database call anywhere in either script. The already-drawn
+  exclusion check in `01b` (previously an anti-join against
+  `db_read_titles()`) is now an anti-join against
+  `read_all_sample_titles()` -- same logic, file-sourced instead of
+  DB-sourced.
+- **`02_scrape_histograms.R`**: `fetch_histogram_cached()` no longer
+  touches DuckDB either. It checks `histogram_is_cached(tconst)`; if the
+  `.rds` file exists (success *or* a recorded failure -- both are
+  legitimate final cache states, so a prior failure isn't silently
+  retried every run) it reads and returns that; otherwise it fetches,
+  saves the result via `saveRDS()`, and returns it. `fetch_missing()` now
+  asks `titles_missing_histograms_from_files()` for its pending list --
+  purely file-vs-file, same as everything else in this script.
+  `migrate_existing_cache()` (round 1's one-time DB-backfill helper) is
+  deleted outright: there's no migration concept left once the files
+  themselves are always the source of truth and the warehouse is always
+  rebuilt fresh from them.
+- **`R/00_db.R`**: now purely the warehouse. `rehydrate_db()` reads
+  everything currently on disk via `00_files.R` (every sample CSV, every
+  cached histogram) and does a full `DROP TABLE IF EXISTS` +
+  `dbWriteTable()` for both `titles` and `histograms` -- a wholesale
+  rebuild, not an incremental upsert, so the warehouse can never end up
+  holding stale or orphaned rows left over from an earlier run. This
+  replaces round 1's `ensure_schema()`/`upsert_df()`/`INSERT OR REPLACE`
+  machinery entirely -- there's no per-row upsert logic anywhere in this
+  design, because nothing ever writes to the warehouse incrementally.
+  `db_read_titles()`/`db_read_histograms()` keep the same names and
+  signatures as round 1, so 03/04/05 needed no code changes at all --
+  they already read via those functions, which is exactly the boundary
+  this design wants analysis to sit behind.
+- **`rehydrate_db()` is never called automatically.** Not by scraping, not
+  by 03/04/05 themselves. It's a deliberate, visible, single-line step you
+  run yourself when you want analysis to see the latest fetches --
+  matching Mark's framing that operational-store and data-warehouse are
+  "two thoroughly distinct steps," never one system quietly doing both
+  jobs on your behalf.
+
+**Practical consequence, which is the whole point**: adding "another
+couple of thousand titles" later is now: (1) write a new
+`*sample_titles*.csv` (anything that excludes `read_all_sample_titles()`
+when it draws), (2) call `fetch_missing()`, (3) call `rehydrate_db()` once
+when you're ready to look at the results. No wave-tracking, no upsert
+logic, no shared database connection during scraping at all -- and the
+`.duckdb` file itself is now fully disposable: delete it, call
+`rehydrate_db()`, and it's back, byte-for-byte equivalent, from the files.
+
+**Why this is a real architectural improvement and not just relabeling**:
+round 1's design was already loosely coupled in the sense Mark first asked
+for (no compile step, no wave-CSV bookkeeping) -- but "loosely coupled"
+still meant every scrape touched a shared, stateful resource. Round 2
+means scraping has *zero* dependency on anything except the filesystem,
+which is the property that actually matters for "I can run this scraper
+anywhere, any time, without anything else running or configured, and
+sort out what it means for analysis later, separately, on my own
+schedule."
 
 ## Known-brigaded exclusion list: verification pass
 

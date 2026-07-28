@@ -75,8 +75,14 @@ library(tidyverse)
 library(httr2)
 library(jsonlite)
 
-cache_dir <- "data/raw/histograms"
-dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+## Pure file-based cache -- no database dependency here at all. `cache_dir`,
+## histogram_cache_path() and histogram_is_cached() all live in 00_files.R
+## (the operational layer); this script only ever reads/writes one .rds
+## file per tconst there. The DuckDB warehouse (00_db.R) is a downstream,
+## disposable copy that rehydrate_db() builds from these files -- scraping
+## neither knows nor cares that it exists.
+source("R/00_files.R")
+
 debug_dir <- "data/raw/debug_graphql"
 dir.create(debug_dir, recursive = TRUE, showWarnings = FALSE)
 
@@ -242,9 +248,20 @@ fetch_histogram <- function(tconst, verbose_on_failure = TRUE) {
 ## keeping the conservative default here means any *new*, unreviewed call
 ## site doesn't silently inherit the faster pacing without a deliberate
 ## choice.
+##
+## The cache is one .rds file per tconst in data/raw/histograms/
+## (histogram_cache_path(), 00_files.R) -- a title counts as "already
+## attempted" the moment that file exists, whether the attempt succeeded
+## (10 rows) or failed (0 rows; see fetch_histogram()'s error handling
+## below). Both are legitimate, final cache states -- a failure isn't
+## silently retried on every re-run, matching 00_files.R's own framing of
+## this. This is what makes the whole pipeline loosely coupled: this
+## function doesn't know or care which sample/wave a tconst came from, and
+## nothing here ever touches a database -- rehydrate_db() (00_db.R) is a
+## wholly separate, later step that reads whatever's sitting in this cache
+## directory once someone wants to analyse it.
 fetch_histogram_cached <- function(tconst, min_delay = 3, max_delay = 6) {
-  cache_path <- file.path(cache_dir, paste0(tconst, ".rds"))
-  if (file.exists(cache_path)) return(readRDS(cache_path))
+  if (histogram_is_cached(tconst)) return(tibble::as_tibble(readRDS(histogram_cache_path(tconst))))
 
   message("Fetching ", tconst, " ...")
   Sys.sleep(runif(1, min_delay, max_delay))
@@ -257,7 +274,7 @@ fetch_histogram_cached <- function(tconst, min_delay = 3, max_delay = 6) {
     }
   )
 
-  saveRDS(result, cache_path)
+  saveRDS(result, histogram_cache_path(tconst))
   result
 }
 
@@ -303,13 +320,11 @@ run_smoke_test()
 ## not a silent global change. See DECISIONS.md for the reasoning on when
 ## it's actually reasonable to go faster.
 ##
-## This function only fetches + caches (each title's result already lands in
-## data/raw/histograms/{tconst}.rds via fetch_histogram_cached) -- it does
-## NOT write the combined histograms_raw.csv itself. With multiple sample
-## waves potentially in flight, always overwriting one fixed output file
-## here would silently clobber earlier waves' compiled results. Call
-## compile_histograms() once you're ready to assemble the analysis-ready
-## file across however many sample CSVs you've fetched.
+## Each title's result lands as its own .rds file in data/raw/histograms/
+## via fetch_histogram_cached() -- there's no separate compile step and no
+## database write here. Once you're ready to analyse, call rehydrate_db()
+## (00_db.R) once to build the DuckDB warehouse from every cached file, then
+## 03/04/05/06/app.R read from that (db_read_titles() / db_read_histograms()).
 run_full_batch <- function(sample_csv = "data/processed/bakeoff_sample_titles.csv",
                             min_delay = 3, max_delay = 6) {
   titles <- read_csv(sample_csv, show_col_types = FALSE)
@@ -325,43 +340,36 @@ run_full_batch <- function(sample_csv = "data/processed/bakeoff_sample_titles.cs
 # Uncomment once ready:
 # histograms <- run_full_batch()
 
-# ---- compiling the analysis-ready file across one or more waves -----------
+# ---- the "smooth" incremental workflow: just fetch whatever's missing -----
 #
-## Reads whichever sample CSVs you pass, unions their tconsts (a title
-## fetched via more than one wave's list is only counted once), pulls each
-## one's cached histogram from data/raw/histograms/*.rds, and writes the
-## single combined file 03_fit_models.R and friends expect. Safe to call
-## again after each new wave -- it always rebuilds from the full cache
-## rather than appending, so there's no risk of accumulating duplicates or
-## missing a re-fetched title.
-compile_histograms <- function(
-    sample_csvs = c("data/processed/bakeoff_sample_titles.csv"),
-    out_path = "data/processed/histograms_raw.csv"
-) {
-  all_tconsts <- map(sample_csvs, ~ read_csv(.x, show_col_types = FALSE)$tconst) |>
-    unlist() |>
-    unique()
-
-  cached_paths <- file.path(cache_dir, paste0(all_tconsts, ".rds"))
-  have_cache <- file.exists(cached_paths)
-
-  if (any(!have_cache)) {
-    message(
-      sum(!have_cache), " of ", length(all_tconsts), " titles across ",
-      length(sample_csvs), " sample file(s) have no cached histogram yet -- ",
-      "run_full_batch() on the relevant sample CSV(s) first. Compiling ",
-      "only the ", sum(have_cache), " titles that are already cached."
-    )
+## This is the entry point for "I want another couple of thousand titles"
+## later: write a new *sample_titles*.csv (01b, or a future variant of it --
+## anything that draws from `candidates` excluding read_all_sample_titles(),
+## same pattern as wave 2), then call this. It doesn't need a sample_csv
+## argument at all -- it asks the file layer directly
+## (titles_missing_histograms_from_files(), 00_files.R) which tconsts, across
+## every sample CSV on disk, don't have a cached histogram file yet, and
+## fetches exactly those. No wave-tracking, no CSV path to remember here, no
+## compile step afterward, no database involved at any point.
+##
+## Order is shuffled (not just "whatever order the file list happens to
+## return") for the same reason wave 2's sample CSV is pre-shuffled: an
+## interrupted run should leave an unbiased-feeling subset of what was
+## pending, not a subset determined by incidental file-listing order.
+fetch_missing <- function(min_delay = 3, max_delay = 6) {
+  pending <- titles_missing_histograms_from_files()
+  if (length(pending) == 0) {
+    message("Nothing pending -- every title in every sample CSV already has a cached histogram file.")
+    return(invisible(tibble()))
   }
+  message(length(pending), " titles pending. Fetching in random order...")
+  pending <- sample(pending)
 
-  histograms <- map_dfr(cached_paths[have_cache], readRDS)
-
-  write_csv(histograms, out_path)
-  message("Wrote ", nrow(histograms), " histogram rows for ", sum(have_cache),
-          " titles to ", out_path, ".")
+  histograms <- map_dfr(
+    pending,
+    ~ fetch_histogram_cached(.x, min_delay = min_delay, max_delay = max_delay)
+  )
   invisible(histograms)
 }
 
-# Once every wave you care about has been fetched:
-# compile_histograms(c("data/processed/bakeoff_sample_titles.csv",
-#                       "data/processed/wave2_sample_titles.csv"))
+# fetch_missing(min_delay = 1, max_delay = 2)

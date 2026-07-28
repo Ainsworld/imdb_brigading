@@ -23,9 +23,16 @@
 ## and citation-checked -- see DECISIONS.md) are excluded from both pools
 ## before sampling, so the core bake-off isn't seeded with titles already
 ## known to have a contaminated vote history.
+##
+## This script only ever reads/writes plain files (the sample CSV) -- it
+## has no database dependency at all. The DuckDB warehouse (00_db.R) is
+## rebuilt from these files by rehydrate_db() as a separate, later step for
+## analysis; see DECISIONS.md for why that split is deliberate.
 
 library(tidyverse)
 library(httr2)
+
+source("R/00_files.R")
 
 # ---- config ------------------------------------------------------------
 
@@ -365,4 +372,10 @@ message(
   round(100 * mean(sample_titles$titleType == "tvEpisode")), "% tv)."
 )
 
+## This CSV -- matching the *sample_titles*.csv naming convention
+## (00_files.R) -- IS the operational output of this script, full stop.
+## Nothing else happens here: no database write, no upsert. Analysis sees
+## this data once someone runs rehydrate_db() (00_db.R), which reads every
+## such CSV on disk, this one included, without needing to know it exists
+## by name.
 write_csv(sample_titles, file.path(data_proc_dir, "bakeoff_sample_titles.csv"))

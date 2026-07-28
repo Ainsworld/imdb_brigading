@@ -9,21 +9,24 @@
 ## and the M0-M3 fitting functions), then this file.
 
 library(tidyverse)
+source("R/00_db.R")
 source("R/03_fit_models.R")
 
 # ---- data loaders -----------------------------------------------------------
 # Centralised here so 05, the Quarto report, and app.R all load the same way.
 # Returns a list so callers can do `d <- load_bakeoff_data(); d$fits` etc.
-
-load_bakeoff_data <- function(
-    fits_path   = "data/processed/model_fits_full.rds",
-    hist_path   = "data/processed/histograms_raw.csv",
-    titles_path = "data/processed/bakeoff_sample_titles.csv"
-) {
+#
+# Histograms and titles now come straight from the shared DuckDB store
+# (00_db.R) rather than fixed CSV paths -- so this always reflects
+# whichever titles have been fetched across every sample wave, not just
+# whichever CSV happened to be named here. Model fits are a separate,
+# still-file-based artefact (03_fit_models.R's own output), unrelated to
+# the scraping/sample-wave coupling this change is about.
+load_bakeoff_data <- function(fits_path = "data/processed/model_fits_full.rds") {
   fits <- readRDS(fits_path)
-  histograms <- read_csv(hist_path, show_col_types = FALSE) |>
+  histograms <- db_read_histograms() |>
     complete(tconst, rating = 1:10, fill = list(vote_count = 0))
-  titles <- read_csv(titles_path, show_col_types = FALSE)
+  titles <- db_read_titles()
   list(fits = fits, histograms = histograms, titles = titles)
 }
 
@@ -48,7 +51,7 @@ plot_title_fit <- function(tconst, fits, histograms, titles = NULL,
     mutate(observed_prop = vote_count / sum(vote_count))
 
   if (nrow(obs) == 0) {
-    stop("No histogram data for ", tconst, " -- check it's in histograms_raw.csv")
+    stop("No histogram data for ", tconst, " -- check it's been fetched into the database (see 02_scrape_histograms.R)")
   }
 
   title_fits <- fits |>
