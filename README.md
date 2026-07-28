@@ -33,6 +33,38 @@ happened and what it rules out.
      next run.
 - Scripts 05 (per-title visualisation + Shiny app) and 06 (aggregate
   scatterplot) are new, unrun for the same reason as above.
+- Script 02 was rewritten a second time. The httr2 version first failed with
+  an empty response body (fixed with fuller browser-shaped headers), then
+  failed again with "no `__NEXT_DATA__` script found" -- but Mark confirmed
+  by viewing the real page in his own browser that the script tag and real
+  histogram data genuinely are there. Root cause: AWS WAF Bot Control gates
+  the page behind a JS proof-of-work challenge (visible in his browser's
+  request as an `aws-waf-token` cookie and `x-amzn-waf-frontier-*` headers)
+  that a plain HTTP client can never pass. Script 02 now drives a real
+  headless Chrome session via `chromote` instead of httr2/rvest, so the
+  challenge JS actually executes. The JSON schema itself hasn't changed --
+  only the fetch mechanism needed to.
+- **Scraper is currently PAUSED, not working.** The chromote smoke test hit
+  an escalating block: two requests hung indefinitely, the third came back
+  a bare, unbranded `403 Forbidden` (no IMDb page, no challenge script --
+  a flat edge-level deny). Could be short-term IP-level rate limiting from a
+  bursty day of testing (self-resolving), or AWS WAF fingerprinting the
+  automated browser itself (harder, and arguably a different ethical
+  posture than "just needs a browser" -- see `DECISIONS.md`). Plan: wait
+  several hours, retry one title at a time with the now much longer
+  built-in delay (20-40s), and only consider automation-evasion fixes if
+  the bare 403 recurs after that. See the status note at the top of
+  `R/02_scrape_histograms.R` for full detail.
+- **Found an alternative pilot data source**: CRAN's `ggplot2movies`
+  package ships a `movies` dataset with `r1`-`r10` columns -- an actual
+  per-decile vote-share histogram, no scraping required, for ~58,800
+  titles. Caveats: movies only (no TV episodes), a frozen ~2009-2010
+  snapshot, and the package's own docs describe the `r1`-`r10` scaling
+  ambiguously ("multiplying by ten gives percentile to nearest 10%") --
+  verify by checking `rowSums(r1:r10)` against `votes` before trusting it
+  as exact counts. Good for testing the M0-M3 bake-off immediately while
+  the live scraper is paused; not wired into this pipeline yet (no
+  `tconst` to join against the rest of the sample).
 
 ## Folder structure
 
@@ -76,9 +108,11 @@ shiny::runApp()   # from the project root, needs data/processed/* to exist
 
 ## Dependencies
 
-`tidyverse`, `httr2`, `rvest`, `jsonlite`, `extraDistr` (Beta-Binomial pmf),
-`shiny`, `ggrepel`. No Stan/brms/CUB package dependency -- all four models
-are hand-written likelihoods (see `DECISIONS.md` for why).
+`tidyverse`, `chromote` (headless-Chrome scraping -- needs a local Chrome or
+Chromium install; see script 02 for why httr2/rvest weren't enough),
+`jsonlite`, `extraDistr` (Beta-Binomial pmf), `shiny`, `ggrepel`. No
+Stan/brms/CUB package dependency -- all four models are hand-written
+likelihoods (see `DECISIONS.md` for why).
 
 ## Known gaps / not yet built
 
@@ -90,4 +124,6 @@ are hand-written likelihoods (see `DECISIONS.md` for why).
   a genuine two-sided shelter extension wasn't implemented (see
   `DECISIONS.md`).
 - Scraper (script 02) has not been smoke-tested against a live IMDb page --
-  do this before running the full 500-title batch.
+  do this before running the full 500-title batch. It now uses `chromote`
+  (headless Chrome) specifically because plain HTTP requests are blocked by
+  an AWS WAF JS challenge -- see the header comment in the script.

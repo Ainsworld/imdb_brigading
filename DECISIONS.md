@@ -160,6 +160,55 @@ histogram (not available in the bulk export) requires hitting the
 rate-limited, cached requests -- not a bulk crawl. Output is a personal
 research project / at-most a blog post, not a commercial product.
 
+## Scraper fetch mechanism: chromote, not httr2
+
+Script 02 originally used `httr2` for plain HTTP GETs. Confirmed (from the
+request headers a real browser sends to the same URL: an `aws-waf-token`
+cookie, `x-amzn-waf-frontier-ja4` TLS-fingerprint header,
+`x-amzn-waf-frontier-bot-control`) that IMDb's `/ratings/` pages sit behind
+AWS WAF Bot Control's JS proof-of-work challenge -- a plain HTTP client
+never executes that JS, never earns the token, and gets served an
+interstitial instead of the real page. This is why httr2 saw an empty body
+initially, and later a body that parsed as HTML but had no real
+`__NEXT_DATA__` content, even though the tag and real histogram data
+demonstrably exist in the page a real browser receives. The fix was to
+switch script 02 to drive a real headless Chrome session via `chromote`, so
+the challenge JS actually runs before the DOM is read. The histogram JSON
+schema itself did not change.
+
+That fix hit a further, harder wall: the actual smoke test against
+chromote produced two hung requests and one bare `403 Forbidden` (no IMDb
+branding, no challenge page -- a flat edge-level deny). Two live
+hypotheses, not yet distinguished: (a) ordinary short-term IP/session rate
+limiting from a bursty day of automated requests, which is self-resolving
+with a long pause and much slower pacing; (b) IMDb's bot management
+fingerprinting the automated-browser signals CDP-driven tools leave behind
+(`navigator.webdriver`, headless-specific renderer strings, etc.) and
+denying outright rather than issuing a solvable challenge.
+
+Deliberately did not push straight into automation-evasion fixes (patching
+`navigator.webdriver`, disabling CDP tells, proxy/IP rotation) without
+checking in first. Mark's own scraping-ethics framing (see above) was
+about whether it's reasonable to look at public data without a login --
+not about whether it's reasonable to actively defeat infrastructure a site
+has deliberately built to stop automated access. If (b) turns out to be
+what's happening, continuing requires a real decision about how far to
+push that, not just a bigger bag of tricks. Mark's steer: pause, and check
+for an existing dataset before deciding.
+
+That check surfaced `ggplot2movies` (CRAN) -- a `movies` dataset with
+`r1`-`r10` columns giving the actual per-decile vote-share histogram, no
+scraping needed, for ~58,800 titles. It's a frozen ~2009-2010 snapshot,
+movies only (no TV episodes, unlike this project's intended sample), and
+its own documentation describes the `r1`-`r10` scaling ambiguously enough
+("multiplying by ten gives percentile to nearest 10%") that the exact
+vote-count reconstruction should be verified (e.g. `rowSums(r1:r10)`
+against `votes`) rather than trusted blind. Useful as an immediate,
+scraping-free pilot dataset for the M0-M3 functional-form bake-off while
+the live scraper is paused -- it has no `tconst`, so it's a separate,
+parallel data source rather than a drop-in replacement for the rest of
+this pipeline (which is keyed by `tconst` throughout).
+
 ## Open questions for whoever picks this up next
 
 1. Does the bake-off actually show M3 beating M2 on BIC (not just AIC) --
