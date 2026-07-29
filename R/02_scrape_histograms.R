@@ -149,13 +149,47 @@ user_agent_string <- paste(
   "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36 Edg/150.0.0.0"
 )
 
+## Every fetch attempt gets a `status` classification, not just a bare
+## tibble -- this is the fix for a real bug found by auditing the actual
+## cache after wave 2: a 200 response with a genuinely empty histogram
+## (`"histogram": {}` -- IMDb's honest way of saying "nothing to show for
+## this title", confirmed to correlate strongly with vote count: ~90%
+## empty under 2,000 votes, ~14% empty above 500k -- see DECISIONS.md) was
+## being caught by the same generic tryCatch as a hard HTTP error or an
+## unparseable response, and cached identically either way. Once a .rds
+## file existed at all, histogram_is_cached() treated it as permanently
+## resolved -- which is *correct* for "IMDb has no data for this title"
+## (retrying won't change that) but *wrong* for a genuine transient
+## failure (a block, a network blip, a schema change), which would then
+## never be retried either, silently. These four statuses fix that by
+## letting histogram_is_cached() (00_files.R) tell them apart:
+##
+##   "ok"          -- real 10-row histogram
+##   "no_data"     -- confirmed empty-histogram response; final, not
+##                    treated as a failure, not retried by default
+##   "http_error"  -- non-200 response; NOT final, will be retried
+##   "parse_error" -- 200 but unparseable JSON, or a shape that's neither
+##                    a real histogram nor the known-empty one; NOT final,
+##                    will be retried
+
+fetch_result <- function(tconst, status, detail = NA_character_, data = NULL) {
+  if (is.null(data)) data <- tibble(tconst = character(), rating = integer(), vote_count = integer())
+  list(tconst = tconst, status = status, detail = detail, fetched_at = Sys.time(), data = data)
+}
+
 #' Fetch and parse the ratings histogram for one title via IMDb's own
 #' internal GraphQL endpoint, reusing a real, already-authenticated browser
 #' session cookie rather than trying to pass the WAF challenge from scratch.
 #'
+#' Always returns a structured `fetch_result()` (see above) rather than
+#' throwing on an expected failure shape -- only a genuinely unanticipated
+#' R-level error (network failure, etc.) should propagate as an actual
+#' condition, which fetch_histogram_cached() below still catches as a
+#' last resort and records as status "error".
+#'
 #' @param tconst              IMDb title id, e.g. "tt0111161"
-#' @param verbose_on_failure  print/save diagnostics if the histogram can't
-#'                            be located in the response
+#' @param verbose_on_failure  print/save diagnostics for anything that
+#'                            isn't the confirmed "no_data" case
 fetch_histogram <- function(tconst, verbose_on_failure = TRUE) {
   cookie <- get_imdb_cookie()
 
@@ -200,35 +234,59 @@ fetch_histogram <- function(tconst, verbose_on_failure = TRUE) {
               "token to the browser's TLS fingerprint (see the caveats at the top of ",
               "this file for the fallback plan).")
     }
-    stop("Non-200 response (", status, ") for ", tconst)
+    return(fetch_result(tconst, "http_error", paste("HTTP", status)))
   }
 
   body <- tryCatch(
     resp_body_json(resp, simplifyVector = FALSE),
-    error = function(e) {
-      if (verbose_on_failure) {
-        debug_path <- file.path(debug_dir, paste0(tconst, "_unparseable.txt"))
-        writeLines(resp_body_string(resp), debug_path)
-        message("Response wasn't valid JSON for ", tconst, " -- raw body saved to ", debug_path)
-      }
-      stop("Could not parse response as JSON for ", tconst, ": ", conditionMessage(e))
-    }
+    error = function(e) NULL
   )
+  if (is.null(body)) {
+    if (verbose_on_failure) {
+      debug_path <- file.path(debug_dir, paste0(tconst, "_unparseable.txt"))
+      writeLines(resp_body_string(resp), debug_path)
+      message("Response wasn't valid JSON for ", tconst, " -- raw body saved to ", debug_path)
+    }
+    return(fetch_result(tconst, "parse_error", "response was not valid JSON"))
+  }
 
   hist_node <- find_histogram(body)
   if (is.null(hist_node)) {
+    ## Confirmed shape for "IMDb has nothing to show here":
+    ## data.title.aggregateRatingsBreakdown.histogram == {} (an empty
+    ## object/list, not absent, not an error). This was verified against
+    ## real saved responses, not assumed -- every one of 2,152 fetches
+    ## audited after wave 2 that came back this way had this exact shape,
+    ## and it correlates with vote count the way a genuine "not enough
+    ## data to compute a breakdown" cutoff would, not with time/rate --
+    ## see DECISIONS.md. Anything else unrecognised is NOT assumed to be
+    ## this same case -- it's saved and flagged as parse_error instead, so
+    ## a real schema change or a real block doesn't get quietly folded
+    ## into "no_data" and left unretried.
+    breakdown <- tryCatch(body$data$title$aggregateRatingsBreakdown$histogram, error = function(e) NULL)
+    if (is.null(breakdown) || length(breakdown) == 0) {
+      return(fetch_result(
+        tconst, "no_data",
+        "IMDb returned an empty histogram object -- title is likely below whatever vote/activity threshold IMDb needs before it computes one"
+      ))
+    }
+
     debug_path <- file.path(debug_dir, paste0(tconst, "_response.json"))
     writeLines(toJSON(body, auto_unbox = TRUE, pretty = TRUE), debug_path)
-    stop("Got a 200 response but could not locate a {rating, voteCount} ",
-         "histogram in it for ", tconst, " -- response saved to ", debug_path,
-         " for inspection. The field names in this GraphQL response may ",
-         "differ from the __NEXT_DATA__ version this was originally written ",
-         "against -- check the saved JSON and adjust looks_like_histogram() ",
-         "if needed.")
+    if (verbose_on_failure) {
+      message("---- diagnostic for ", tconst, " ----")
+      message("200 OK but an unrecognised response shape (not a valid histogram, ",
+              "not the known-empty one either) -- saved to ", debug_path)
+    }
+    return(fetch_result(
+      tconst, "parse_error",
+      paste0("200 OK but no recognisable histogram shape -- response saved to ", debug_path)
+    ))
   }
 
-  map_dfr(hist_node, ~ tibble(rating = as.integer(.x$rating), vote_count = as.integer(.x$voteCount))) |>
+  df <- map_dfr(hist_node, ~ tibble(rating = as.integer(.x$rating), vote_count = as.integer(.x$voteCount))) |>
     mutate(tconst = tconst, .before = 1)
+  fetch_result(tconst, "ok", data = df)
 }
 
 # ---- polite batch fetch with caching --------------------------------------
@@ -241,41 +299,48 @@ fetch_histogram <- function(tconst, verbose_on_failure = TRUE) {
 ##
 ## These defaults (3-6s) are the conservative baseline reasoned through in
 ## DECISIONS.md, before there was any real evidence the GraphQL approach
-## would hold up at all. Wave 1 (~250+ fetches at this pace, no blocks) is
-## now real evidence it's stable, which is why wave 2 calls run_full_batch()
-## with faster min_delay/max_delay explicitly (see R/01b_wave2_sample.R and
-## DECISIONS.md) rather than this function's own defaults being changed --
+## would hold up at all. Every batch since has fetched clean at
+## progressively faster pacing (see R/01b_sample_representative.R and
+## DECISIONS.md), each call site passing min_delay/max_delay explicitly
+## rather than this function's own defaults being changed globally --
 ## keeping the conservative default here means any *new*, unreviewed call
 ## site doesn't silently inherit the faster pacing without a deliberate
 ## choice.
 ##
 ## The cache is one .rds file per tconst in data/raw/histograms/
-## (histogram_cache_path(), 00_files.R) -- a title counts as "already
-## attempted" the moment that file exists, whether the attempt succeeded
-## (10 rows) or failed (0 rows; see fetch_histogram()'s error handling
-## below). Both are legitimate, final cache states -- a failure isn't
-## silently retried on every re-run, matching 00_files.R's own framing of
-## this. This is what makes the whole pipeline loosely coupled: this
-## function doesn't know or care which sample/wave a tconst came from, and
-## nothing here ever touches a database -- rehydrate_db() (00_db.R) is a
-## wholly separate, later step that reads whatever's sitting in this cache
+## (histogram_cache_path(), 00_files.R), holding the whole structured
+## fetch_result() (status/detail/data), not a bare tibble. A title counts
+## as "already attempted, don't retry" (histogram_is_cached(), 00_files.R)
+## only once its status is "ok" or "no_data" -- both are genuinely final:
+## a real histogram, or a confirmed empty one. "http_error"/"parse_error"/
+## "error" are NOT final -- histogram_is_cached() returns FALSE for those,
+## so a later fetch_missing() run will retry them rather than treating a
+## transient failure as permanent. This is the fix for a real bug found by
+## auditing wave 2's actual cache: every one of 2,152 "failed" fetches had
+## silently been treated as done, indistinguishable from a genuine block,
+## because the old cache only recorded row count (0 vs 10), not *why*.
+##
+## This is what makes the whole pipeline loosely coupled: this function
+## doesn't know or care which sample/wave a tconst came from, and nothing
+## here ever touches a database -- rehydrate_db() (00_db.R) is a wholly
+## separate, later step that reads whatever's sitting in this cache
 ## directory once someone wants to analyse it.
 fetch_histogram_cached <- function(tconst, min_delay = 3, max_delay = 6) {
-  if (histogram_is_cached(tconst)) return(tibble::as_tibble(readRDS(histogram_cache_path(tconst))))
+  if (histogram_is_cached(tconst)) return(read_cached_histogram_result(tconst)$data)
 
   message("Fetching ", tconst, " ...")
   Sys.sleep(runif(1, min_delay, max_delay))
 
   result <- tryCatch(
     fetch_histogram(tconst),
-    error = function(e) {
-      warning("Failed for ", tconst, ": ", conditionMessage(e))
-      tibble(tconst = tconst, rating = integer(), vote_count = integer())
-    }
+    error = function(e) fetch_result(tconst, "error", conditionMessage(e))
   )
+  if (result$status %in% c("http_error", "parse_error", "error")) {
+    warning("Failed for ", tconst, " (", result$status, "): ", result$detail)
+  }
 
   saveRDS(result, histogram_cache_path(tconst))
-  result
+  result$data
 }
 
 # ---- smoke test ------------------------------------------------------------
@@ -308,7 +373,7 @@ run_smoke_test()
 # ---- full batch (only run once the smoke test looks right) ----------------
 #
 ## `sample_csv` drives both WHICH titles get fetched and in what ORDER --
-## for a randomly-drawn sample (e.g. wave 2, see R/01b_wave2_sample.R) that
+## for a randomly-drawn sample (e.g. R/01b_sample_representative.R) that
 ## order should already be randomised in the CSV itself, not re-sorted here,
 ## so that a run interrupted partway through still leaves an unbiased random
 ## subsample rather than a subsample skewed toward however the CSV happened
@@ -325,9 +390,16 @@ run_smoke_test()
 ## database write here. Once you're ready to analyse, call rehydrate_db()
 ## (00_db.R) once to build the DuckDB warehouse from every cached file, then
 ## 03/04/05/06/app.R read from that (db_read_titles() / db_read_histograms()).
-run_full_batch <- function(sample_csv = "data/processed/bakeoff_sample_titles.csv",
-                            min_delay = 3, max_delay = 6) {
-  titles <- read_csv(sample_csv, show_col_types = FALSE)
+##
+## `sample_csv` has no default -- there is no longer one canonical sample
+## file. Different draws (core / tv_topup / representative /
+## curated_brigaded -- see 00_sampling.R) each write their own CSV; pass
+## whichever one you actually want fetched, or use `attr(drawn, "path")`
+## where `drawn` is what draw_sample() returned for that run. To fetch
+## across every draw at once regardless of filename, use fetch_missing()
+## below instead.
+run_full_batch <- function(sample_csv, min_delay = 3, max_delay = 6) {
+  titles <- read_csv(sample_csv, col_types = sample_titles_col_types)
 
   histograms <- map_dfr(
     titles$tconst,
@@ -338,7 +410,7 @@ run_full_batch <- function(sample_csv = "data/processed/bakeoff_sample_titles.cs
 }
 
 # Uncomment once ready:
-# histograms <- run_full_batch()
+# histograms <- run_full_batch(sample_csv = "data/processed/core_sample_titles.csv")
 
 # ---- the "smooth" incremental workflow: just fetch whatever's missing -----
 #

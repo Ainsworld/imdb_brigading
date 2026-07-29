@@ -55,7 +55,3 @@ rsconnect/
 # Personal IMDb session cookie used by R/02_scrape_histograms.R -- contains
 # live session/auth tokens, must never be committed
 imdb_cookie.txt
-
-# fetched data
-raw/
-data/processed/bakeoff_sample_titles.csv

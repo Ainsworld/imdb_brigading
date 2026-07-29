@@ -162,6 +162,98 @@ Known-brigaded titles (see below) are excluded from the candidate pool
 *before* either draw, so neither the core sample nor the TV top-up can pull
 in a title already flagged as contaminated.
 
+## Sample selection refactor: three reasons for inclusion, one shared driver
+
+By the time wave 2 (a votes-weighted draw, `01b_wave2_sample.R`) and a
+generalised "fetch more, faster" top-up (`01c_topup_sample.R`) both
+existed alongside the original core/tv_topup stratified logic in
+`01_get_title_list.R`, Mark called the result out directly: "this whole
+thing is crying out to be refactored... the code is feeling very un-DRY."
+He was right, and diagnosed the actual cause correctly too, not just the
+symptom -- there wasn't one copy-pasted bug to fix, there were three
+different *reasons* a title deserves to be in the sample, each
+implemented as its own bespoke script:
+
+1. **Notable for its era** -- most-voted-on within each decade (the
+   original core/tv_topup design).
+2. **Representative of the whole population** -- votes-weighted random
+   draw (wave 2).
+3. **Deliberately interesting** -- a named, curated case. Mark pointed out
+   that being known-brigaded is exactly this kind of reason, in the same
+   sense the other two are reasons -- it just calls for its own explicit
+   tag rather than a statistical draw at all.
+
+**What changed** (`R/00_sampling.R`, new): each reason became a small,
+pure "pool in, selected rows out" strategy function --
+`sample_stratified_by_era()`, `sample_pps()`, `sample_explicit()` -- and
+every script's job shrank to "which pool, which strategy, which tag,"
+routed through one shared driver, `draw_sample()`. That function is the
+only place that (a) excludes every tconst already in any
+`*sample_titles*.csv` on disk, (b) tags the result with `sample_source`,
+and (c) writes the CSV -- so none of that logic gets re-implemented, or
+re-broken, the next time a new reason for inclusion shows up.
+
+**The concrete trigger for doing this now, not just a tidiness pass**:
+Mark asked whether bumping wave 2's `wave2_target_n` and re-running
+`01b_wave2_sample.R` would safely draw "the extra ones." It wouldn't
+have, for two reasons worth being explicit about rather than fixing
+silently: (1) `wave2_target_n` was a per-run draw size, not a running
+total, since the pool already excluded previous draws -- raising it
+wouldn't cap the grand total at that number, it would draw that many
+*more*; (2) re-running the script overwrote `wave2_sample_titles.csv`
+wholesale, so the previous batch's entries would vanish from every sample
+manifest on disk even though their `.rds` histogram caches were still
+sitting there -- orphaned, no longer visible to `rehydrate_db()` or
+analysis. `draw_sample()`'s `unique_sample_path()` fixes this at the
+root: the first draw under a given tag gets a clean filename
+(`core_sample_titles.csv`, `representative_sample_titles.csv`, ...), and
+any later draw under that same tag gets an auto-timestamped filename
+instead of silently overwriting the previous one -- so repeated tinkering
+is safe by default, not just safe if you remember to rename something.
+
+**Known-brigaded titles are now genuinely fetched, not only excluded**:
+`01c_sample_curated.R` draws them (via `sample_explicit()`) into their
+own `curated_brigaded`-tagged cohort, built from `basics`/`ratings`
+directly rather than the `min_votes`-filtered `candidates` pool (a
+curated case is worth fetching regardless of vote count). They're still
+excluded from `candidates`, so `core`/`tv_topup`/`representative` can't
+accidentally include them -- but their actual histograms are now on disk
+and taggable, so a title flagged as known-brigaded can be directly
+compared against the rest of the sample instead of only ever being kept
+out of it. This is what makes the Taskmaster UK Series 18 question
+(below) something this project can actually go and check.
+
+**Concrete file changes**: `01b_wave2_sample.R` and `01c_topup_sample.R`
+are gone (deleted, not left as stale duplicates -- see the note on file
+permissions if you're wondering why that needed an explicit ask).
+`01b_sample_representative.R` replaces both: one script, no fixed seed,
+re-run any time with a new `target_n` for another batch.
+`01c_sample_curated.R` is new, for the known-brigaded fetch.
+`01_get_title_list.R`'s `core`/`tv_topup` draws became three lines calling
+`draw_sample()` instead of a hand-rolled quota-allocation block -- but see
+the next section for a further split that this refactor itself needed,
+once it surfaced a genuine bug in the original single-file design.
+
+**A second split, found while wiring this up, not planned in advance**:
+the original single `01_get_title_list.R` both built `candidates` (needed
+by `01b`/`01c` too, via `source()`) *and* drew the `core`/`tv_topup`
+cohorts in the same file. That meant every time `01b` or `01c` sourced it
+just to get `candidates`, the core/tv_topup `draw_sample()` calls at the
+bottom ran again too -- and because `draw_sample()` auto-timestamps
+rather than silently overwriting on a collision (the whole point of that
+design, see above), each re-source would draw a *fresh, unwanted* extra
+core/tv_topup batch rather than either skipping or clobbering. Caught
+before it shipped, not after: `01_get_title_list.R` was split into
+`01_build_universe.R` (bulk data + `candidates` + known-brigaded
+resolution -- no draw, safe to source from anywhere any number of times)
+and `01a_sample_core.R` (the one-time core/tv_topup draw, sourcing
+`01_build_universe.R` itself). `01b`/`01c` now source `01_build_universe.R`
+directly, never `01a`. The general lesson, worth stating plainly rather
+than filing away silently: a "safe to re-run" primitive
+(`draw_sample()`'s exclusion + auto-timestamp) doesn't make everything
+built on top of it automatically safe to re-run too, if that thing is
+being re-run as a side effect of sourcing a file for an unrelated reason.
+
 ## Scraping / IMDb Conditions of Use
 
 IMDb's Conditions of Use prohibit "data mining, robots, screen scraping...
@@ -325,6 +417,185 @@ pacing, and it costs nothing to keep it. `fetch_histogram_cached()`'s own
 *default* stayed at 3-6s rather than being changed globally, so any future
 call site that doesn't think about this explicitly still gets the
 conservative behaviour by default.
+
+## Histogram fetch failures: a real silent-signaling bug, found and fixed
+
+After wave 2, Mark reported that "at some point" IMDb stopped actually
+returning histograms, but that this happened without any visible error,
+and that the scraper kept writing a cache file for each title regardless
+-- which meant a later `fetch_missing()` run would never know those
+titles needed retrying, because a file existing at all was the only
+thing `histogram_is_cached()` checked.
+
+This was investigated properly rather than patched on the strength of the
+description alone -- Mark's own preference is for verified claims, and
+"a bug fix based on a guess about what happened" isn't verification. No R
+interpreter was available, so `duckdb` and `pyreadr` were installed in
+this session's Python sandbox to query the actual `.duckdb` warehouse and
+read the actual `.rds` cache files directly (3,750 of them). Two
+genuinely separate things turned up, not one:
+
+**1. The literal bug, confirmed.** Every cached histogram file was either
+a 10-row tibble (a real fetch) or a 0-row tibble (any failure at all --
+HTTP error, unparseable JSON, or a response with no recognisable
+histogram in it, all funnelled through one generic `tryCatch`). Of 3,750
+attempted fetches, 2,152 (57%) were 0-row. Every one of those 2,152 had
+been silently treated by `histogram_is_cached()` as a *permanently
+resolved* attempt -- indistinguishable from IMDb genuinely having nothing
+to offer, whether or not that's actually what happened. That's the real
+bug, confirmed exactly as reported: any future run would treat those
+2,152 as done, forever, regardless of the actual reason they failed.
+
+**2. What was actually causing the failures -- NOT what the framing
+suggested.** Checking `data/raw/debug_graphql/` (which the old code
+already saved a response dump to on every failure) showed all 2,152
+failures were the *same*, well-formed response shape:
+
+```json
+{
+  "data": { "title": { "aggregateRatingsBreakdown": { "histogram": {} } } },
+  "extensions": { "disclaimer": "...", "experimentalFields": { "janet": [], "ratings": [] } }
+}
+```
+
+`"histogram": {}` -- an empty object, not an error, not a WAF challenge
+page, not a rate-limit response. Cross-referencing the failure rate
+against each title's `numVotes` (from the bulk dataset, already in the
+`titles` table) showed a strong, monotonic relationship with vote count,
+not with time or fetch order:
+
+| numVotes bucket | fetch count | failure rate |
+|---|---|---|
+| 1,000-2,000 | 177 | 89.8% |
+| 2,000-5,000 | 358 | 82.1% |
+| 5,000-10,000 | 324 | 69.1% |
+| 10,000-50,000 | 711 | 65.1% |
+| 50,000-100,000 | 536 | 61.2% |
+| 100,000-500,000 | 1,283 | 49.3% |
+| 500,000+ | 361 | 14.4% |
+
+This is the opposite of what "IMDb stopped giving me histograms at some
+point" would predict (a step change at some point in time). It looks
+like a genuine, vote-count-dependent cutoff: IMDb doesn't compute a
+ratings-demographic breakdown for a title until it has enough activity,
+and returns an honest empty object rather than an error when it doesn't.
+The reason it *felt* like something changed partway through wave 2 is
+almost certainly that both `01a_sample_core.R`'s and
+`01b_sample_representative.R`'s output CSVs are written/fetched
+ordered by descending `numVotes` -- so later in any given run means
+systematically lower-vote titles, which correlates directly with a
+higher empty-response rate. Not a block. Not a time-based failure. A
+real, stable feature of the data source that the old code had no way to
+tell apart from an actual problem.
+
+**What changed** (`R/02_scrape_histograms.R`, `R/00_files.R`):
+`fetch_histogram()` now always returns a structured `fetch_result()`
+(`tconst`/`status`/`detail`/`fetched_at`/`data`) instead of throwing on
+an expected failure shape, with four statuses: `"ok"` (real histogram),
+`"no_data"` (the confirmed empty-object case above -- final, not a
+failure, not retried), `"http_error"` / `"parse_error"` (NOT final --
+`histogram_is_cached()` returns `FALSE` for these, so `fetch_missing()`
+will retry them). This is the actual fix: a genuine future block or
+schema change now gets retried instead of silently fossilising as "done"
+forever, while the (very common, entirely expected) "this title doesn't
+have enough votes for IMDb to show a breakdown" case correctly stops
+being retried pointlessly.
+
+**Migration**: `R/migrate_histogram_cache_schema_once.R` (one-time, not
+part of the numbered pipeline) rewrites all 3,750 existing cache files
+into the new schema. It does NOT assume every existing 0-row file is
+`"no_data"` -- it re-checks each one's saved `debug_graphql` response
+against the exact confirmed empty-object shape, and only classifies it as
+`"no_data"` if that matches. Anything that doesn't match (missing debug
+file, different shape) becomes `"unknown_legacy_failure"` -- NOT final,
+so it'll be retried rather than the migration quietly assuming it's fine.
+Safe to re-run (already-migrated files, recognisable by already having a
+`$status` field, are left untouched).
+
+**A separate, NOT-yet-resolved finding, flagged rather than fixed**:
+looking at the 1,598 histograms that DID come back successfully, the sum
+of `vote_count` across all 10 ratings is consistently only ~3-5% of the
+title's real `numVotes` (median ratio ~4.2%, tight in the 3.5-4.9%
+interquartile range, stable across the entire fetch history from the
+very first smoke-tested title onward -- Shawshank Redemption, tt0111161,
+3,213,043 real votes vs 151,802 in the fetched histogram, a 4.7% ratio,
+present in the very first "confirmed working" smoke test, not something
+that developed later). This is NOT a duplicate/garbage-response problem
+-- every title's histogram is genuinely unique (checked: zero duplicate
+vote-count vectors across all 1,598), and the ratio correlates strongly
+with total votes (r = 0.97), which rules out a fixed-size sample and is
+consistent with either a genuinely representative percentage-based
+subsample, or a response scoped to some window (e.g. recent activity)
+rather than lifetime votes.
+
+**This has not been independently verified against a live page** --
+`mcp__workspace__web_fetch` returned nothing for the ratings page (the
+known WAF gate), and Claude in Chrome wasn't connected in this session.
+The honest position is: this project doesn't currently know whether
+`TitleFilteredHistogramData`'s histogram represents (a) a genuinely
+representative subsample of all votes (fine for characterising *shape*,
+just with a smaller effective sample size than `numVotes` implies), or
+(b) a recency-windowed subset (which could bias the shape itself, in
+exactly the kind of way this project cares about -- recent controversy-
+driven voting looking different from steady-state opinion). Recommend
+Mark check the actual "IMDb users" ratings-breakdown widget for a known
+title in his own browser (session, real page) and compare its displayed
+total to `numVotes`, before trusting the M0-M3 fits as characterising the
+*whole* vote history rather than some recent slice of it.
+
+**Mark's own hypothesis, worth taking seriously**: the captured request's
+`locale` variable is `"en-US"` (a country-specific locale, not just a
+language tag) and the headers carry `X-Imdb-User-Country: US` explicitly
+-- "TitleFilteredHistogramData", filtered to exactly that. Mark reports
+not finding any captured GraphQL call in his own browser's network tab
+that *doesn't* carry a country filter. This fits the evidence at least as
+well as the recency-window guess above, and better explains why the ratio
+scales with (rather than being independent of) total votes -- different
+titles genuinely have different US-vs-rest-of-world audience splits.
+`R/diagnose_locale_filter.R` (new, one-off, not part of the pipeline) is a
+small experiment Mark can run himself: it re-fetches a single high-vote
+title (Shawshank) under a handful of `locale` values and with/without the
+country/language headers, prints the resulting totals side by side, and
+saves every raw response for manual inspection. If varying these moves
+the total meaningfully, the hypothesis is confirmed, and it means every
+histogram fetched so far (not just the ambiguous ones) is scoped to one
+country -- which would call for re-fetching the whole cache under a
+corrected (or explicitly acknowledged) scope, not just topping it up.
+That's a big enough decision to make once there's a confirmed result, not
+before.
+
+This matters more than the signaling bug above -- the bug is now fixed either way, but
+this open question bears on whether the underlying data means what the
+project has been assuming it means.
+
+## A second real bug: read_csv() guessing different types for the same column
+
+Found while testing the locale/country hypothesis above -- fetching the
+`curated_brigaded` cohort via `fetch_missing()` failed with `dplyr::bind_rows()`
+unable to combine `year_bin <character>` with `year_bin <double>`.
+
+`year_bin` is always a string in R (`sample_stratified_by_era()`/etc.
+build it as either `"pre-1950"` or a decade coerced via `as.character()`),
+but `read_all_sample_titles()` (`00_files.R`) used to call `read_csv()`
+with automatic type guessing, independently per file. `core_sample_titles.csv`
+spans back far enough to actually contain the string `"pre-1950"`, so
+`read_csv()` correctly guesses `year_bin` as character there -- but
+`curated_brigaded_sample_titles.csv` is entirely modern titles (Captain
+Marvel, Snow White, She-Hulk...), so every one of its `year_bin` values
+looks like a plain number, and `read_csv()` guessed *that* file's column
+as double. `map_dfr()` binding both files together then fails outright,
+exactly as reported.
+
+**Fix**: `read_all_sample_titles()` now reads every sample CSV with an
+explicit `col_types` schema (`sample_titles_col_types`, `00_files.R`)
+rather than trusting per-file guessing at all -- pinned for every column,
+not just `year_bin` specifically, since the same failure mode (a column
+that's semantically consistent but happens to look type-ambiguous in a
+small or unusual cohort) could in principle hit any column, not only this
+one. `run_full_batch()` (`02_scrape_histograms.R`) was switched to the
+same explicit schema too, for consistency, even though it only ever reads
+one file at a time and so was never actually exposed to this specific
+bug.
 
 ## Wave 2: votes-weighted random sample
 
@@ -497,7 +768,10 @@ because it's the actual spec this section implements:
   `data/raw/histograms/{tconst}.rds` per attempted fetch), and
   `titles_missing_histograms_from_files()` (a pure file-vs-file diff:
   every tconst in every sample CSV that doesn't yet have a cache file).
-- **`01_get_title_list.R` / `01b_wave2_sample.R`**: no longer import
+- **`01_get_title_list.R` / `01b_wave2_sample.R`** (the latter later
+  generalised into `01b_sample_representative.R` and split further --
+  see "Sample selection refactor" below; the DB-coupling point made here
+  still applied to it before that happened): no longer import
   `00_db.R` at all. They write a `*sample_titles*.csv` and stop -- no
   upsert, no database call anywhere in either script. The already-drawn
   exclusion check in `01b` (previously an anti-join against
@@ -557,6 +831,15 @@ schedule."
 
 ## Known-brigaded exclusion list: verification pass
 
+**Note (see "Sample selection refactor" above): "exclude" here means
+excluded from the statistically-drawn cohorts (`core`/`tv_topup`/
+`representative`), not excluded from fetching entirely.
+`01c_sample_curated.R` now deliberately fetches every title on this list
+into its own `curated_brigaded`-tagged cohort, precisely so it can be
+compared against the rest of the sample rather than only ever kept out of
+it. The verification writeup below is unchanged and still describes what
+is/isn't on the list and why.**
+
 Mark wanted a hand-curated list of titles with well-documented rating
 manipulation, to exclude from the core bake-off sample so it isn't seeded
 with titles already known to have a contaminated vote history. He supplied
@@ -585,8 +868,9 @@ for the previous seven seasons).
 / Godfather (1972) "vote war" story. Real evidence exists (Godfather's
 1-star share moved from 6.1% to 6.4% around The Dark Knight's release) but
 it's small and the sourcing itself calls it "subtle" -- a different
-category of evidence from the verified entries above. `01_get_title_list.R`
-only excludes `confidence == "verified"` rows by default; these two stay in
+category of evidence from the verified entries above. `01_build_universe.R`
+only excludes `confidence == "verified"` rows from `candidates` by default;
+these two stay in
 the reference file as a flagged judgement call rather than silently
 affecting the sample either way.
 
@@ -636,7 +920,7 @@ episode histograms and comparing to other series is a real test rather
 than a research question.
 
 **Mechanism**: exclusion entries are resolved to real `tconst`s inside
-`01_get_title_list.R` by joining against the official bulk datasets
+`01_build_universe.R` (`resolve_known_brigaded()`) by joining against the official bulk datasets
 (`title.basics` for movies/series, `title.episode` for specific episodes
 by season/episode number), not by hardcoding IDs that could easily be
 wrong. The only IDs trusted directly (via a pre-filled `known_tconst`
@@ -667,7 +951,11 @@ read the console output after running script 01.
    specifically was asserted by Gemini's research and could not be
    verified from any source checked (see the exclusion-list verification
    section above). This is a genuine empirical question this project can
-   now actually answer rather than take on faith either way.
+   now actually answer rather than take on faith either way -- Series 18
+   isn't currently on `known_brigaded_titles.csv` (its inclusion was the
+   fabricated-citation claim, not a verified one), so answering this means
+   adding it as its own `curated_brigaded`-style entry (or a one-off fetch)
+   rather than assuming `01c_sample_curated.R` already covers it.
 5. The known-brigaded reference list is a first pass, not a final one --
    several claims were dropped for lack of verification rather than
    confirmed false (see above). Worth revisiting/expanding as more cases

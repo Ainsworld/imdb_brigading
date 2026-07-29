@@ -25,15 +25,26 @@ titles, decomposing each into:
    once estimated *across* many titles rather than one at a time.
 
 This report runs four candidate forms (`R/03_fit_models.R`) against a
-~500-title stratified sample (`R/01_get_title_list.R`, `R/02_scrape_histograms.R`)
+~500-title stratified sample (`R/01a_sample_core.R`, `R/02_scrape_histograms.R`)
 and compares them (`R/04_compare_models.R`).
 
 ## Pipeline
 
 ```{r}
 #| eval: false
-source("R/01_get_title_list.R")      # official bulk datasets, no scraping
-source("R/02_scrape_histograms.R")   # run_smoke_test() first, then run_full_batch()
+source("R/01a_sample_core.R")        # official bulk datasets, no scraping --
+                                      # draws the "core" + "tv_topup" cohorts
+                                      # (see R/00_sampling.R for why sample
+                                      # selection is split into named,
+                                      # tagged cohorts rather than one script)
+source("R/02_scrape_histograms.R")   # run_smoke_test() first, then
+                                      # run_full_batch(sample_csv = ...) for
+                                      # each cohort CSV written above
+rehydrate_db()                       # R/00_db.R -- builds the DuckDB
+                                      # warehouse from every sample CSV +
+                                      # cached histogram on disk; 03/04
+                                      # read from this, not from the files
+                                      # directly, so it must be run first
 source("R/03_fit_models.R")          # run_all_titles()
 source("R/04_compare_models.R")      # win tables, LRT, overlay plot
 ```

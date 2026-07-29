@@ -243,4 +243,4 @@ run_all_titles <- function() {
 }
 
 # Uncomment once script 02 has fetched at least some histograms into the DB:
-# fits <- run_all_titles()
+fits <- run_all_titles()

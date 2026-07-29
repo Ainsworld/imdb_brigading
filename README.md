@@ -14,7 +14,9 @@ happened and what it rules out.
   it has been run end-to-end against real IMDb data by the tool that wrote
   it -- this environment has no R interpreter and no network route to
   `imdb.com` / `datasets.imdbws.com`.
-- First real run (by Mark) surfaced two bugs, now fixed in `01_get_title_list.R`:
+- First real run (by Mark) surfaced two bugs, now fixed (originally in
+  `01_get_title_list.R`; that download/integrity-check logic now lives in
+  `01_build_universe.R` after the sample-selection refactor below):
   1. Base R's `download.file()` times out at 60s by default; `title.basics.tsv.gz`
      (~220MB) didn't finish, and the truncated file was silently treated as
      "already cached" on the next run, with `read_tsv()` reading a truncated
@@ -65,14 +67,57 @@ happened and what it rules out.
   the conservative 3-6s pacing during wave 1 -- see `DECISIONS.md` for why
   that pacing was chosen initially and why wave 2 (below) reasonably speeds
   it up now that there's real evidence behind it.
-- **Wave 2 added**: `R/01b_wave2_sample.R` draws a further votes-weighted
-  random sample (probability of selection proportional to `numVotes`,
-  sampled without replacement from the full eligible pool minus whatever's
-  already been drawn) as a complement to wave 1's deliberately-balanced
-  decade stratification. The output CSV is written already shuffled into
-  its final fetch order, so an interrupted fetch run leaves an unbiased
-  random subsample rather than one skewed toward whatever order the file
-  happened to be sorted in.
+- **Sample selection refactored around three explicit reasons for
+  inclusion** (`R/00_sampling.R`, new): rather than a separate hand-rolled
+  script per new sampling need (which had become duplicated,
+  copy-pasted logic), every draw now goes through one shared
+  `draw_sample(pool, strategy, sample_source, ...)` driver with a small,
+  swappable strategy function:
+  - **notable-per-era** (`sample_stratified_by_era()`, used by
+    `01a_sample_core.R` for the `core` and `tv_topup` cohorts) --
+    equal quota per decade, most-voted within each, so the bake-off isn't
+    dominated by recent franchise titles.
+  - **representative-of-everything** (`sample_pps()`, used by
+    `01b_sample_representative.R`) -- probability of selection
+    proportional to votes across the whole eligible pool, pre-shuffled
+    into fetch order. This one script is now reusable indefinitely for
+    "fetch another batch" -- just bump `target_n` and re-source it; every
+    run automatically excludes everything drawn by any previous run.
+  - **deliberately curated** (`sample_explicit()`, used by
+    `01c_sample_curated.R`) -- an explicit, named tconst list. Right now
+    that's the known-brigaded reference titles: previously excluded from
+    the sample entirely, they're now *also* fetched into their own
+    `curated_brigaded`-tagged cohort, so their actual histograms can be
+    inspected and compared rather than just being kept out of the "clean"
+    training data.
+  Each strategy is a pure function (pool in, selected rows out);
+  `draw_sample()` is the only place that excludes already-sampled titles,
+  tags `sample_source`, and writes the output CSV -- so adding a genuinely
+  new reason for inclusion later is one small function, not a new
+  copy of the whole draw-and-write flow. See `DECISIONS.md` for the
+  duplication this replaced and why the earlier "just bump wave2's target
+  and re-run it" instinct would quietly have overwritten the previous
+  batch's manifest.
+- **Fixed a real bug: failed histogram fetches were silently treated as
+  permanently resolved.** Every cached fetch used to be a bare 10-row (ok)
+  or 0-row (any failure) tibble, with no record of *why* a failure
+  happened -- so a genuine block or transient error would be cached
+  identically to IMDb legitimately having nothing to show, and never
+  retried, forever. An audit of the real cache (3,750 attempted fetches)
+  found 2,152 (57%) were 0-row, ALL of them a confirmed, well-formed empty
+  response (`"histogram": {}`) that correlates strongly with vote count
+  (90% empty under 2,000 votes, 14% empty above 500k) -- not with time,
+  so this wasn't "IMDb went quiet partway through," it's a stable,
+  vote-count-dependent feature of the endpoint. `fetch_histogram()` now
+  returns a structured status (`ok`/`no_data`/`http_error`/`parse_error`)
+  so only genuinely final outcomes stop being retried;
+  `R/migrate_histogram_cache_schema_once.R` (one-time) reclassifies the
+  existing cache accordingly. See `DECISIONS.md` for the full audit,
+  including a separate, still-open finding (NOT fixed, flagged for
+  verification): even successful fetches return only ~3-5% of a title's
+  true `numVotes`, consistently since the very first smoke test -- worth
+  checking against a live browser view before trusting the fitted models
+  as characterising the whole vote history.
 - **Operational files and the DuckDB warehouse are now deliberately
   separate** (Mark's "Schroders standard": operational store and data
   warehouse are two thoroughly distinct steps, never one system doing
@@ -101,12 +146,12 @@ happened and what it rules out.
     straight into DuckDB) that turned out to still be too tightly
     coupled -- see `DECISIONS.md` for both the earlier version and why
     it was replaced.
-- **Sample redesigned**: `01_get_title_list.R` now also (a) excludes a
-  hand-curated, citation-checked list of known-brigaded titles
-  (`reference/known_brigaded_titles.csv`) from the sample entirely, and
-  (b) adds a decade-stratified ~250-title tvEpisode-only top-up on top of
-  the original ~500 (which in practice was almost all movies), so TV ends
-  up a deliberate ~1/3 of the combined ~750-title sample. See
+- **Known-brigaded titles** (`reference/known_brigaded_titles.csv`,
+  hand-curated and citation-checked) are excluded from the `candidates`
+  pool that `core`/`tv_topup`/`representative` all draw from, and the
+  `core` cohort has a decade-stratified ~250-title tvEpisode-only top-up
+  on top of the original ~500 (which in practice was almost all movies),
+  so TV ends up a deliberate ~1/3 of that combined sample. See
   `DECISIONS.md` for the verification pass on the brigading claims
   (several from the initial research were dropped or flagged as unverified
   rather than trusted as-is).
@@ -133,18 +178,35 @@ R/
                              data/imdb_polarisation.duckdb from scratch from
                              00_files.R's files; db_read_titles()/
                              db_read_histograms() for analysis to query.
-  01_get_title_list.R    -- official bulk datasets -> ~750-title stratified sample
-                             (~500 core + ~250 tvEpisode top-up), known-brigaded
-                             titles excluded; writes a *sample_titles*.csv,
-                             nothing else (no DB touch)
-  01b_wave2_sample.R      -- a second, votes-weighted random sample (complements
-                             wave 1's deliberately-balanced design); writes a
-                             *sample_titles*.csv, nothing else
+  00_sampling.R           -- shared selection logic: sample_stratified_by_era()/
+                             sample_pps()/sample_explicit() (pure strategies) +
+                             draw_sample() (the one function that excludes
+                             already-sampled titles, tags sample_source, and
+                             writes the CSV -- every script below just calls
+                             this with a different pool/strategy/tag)
+  01_build_universe.R     -- official bulk datasets -> `candidates` pool +
+                             known-brigaded resolution. No draw here --
+                             01a/01b/01c all source this, so it must be a
+                             no-op with respect to the sample itself.
+  01a_sample_core.R       -- draws the "core" (~500) and "tv_topup" (~250)
+                             notable-per-era cohorts via draw_sample() --
+                             a one-time, named draw, unlike 01b
+  01b_sample_representative.R -- the "representative of everything" cohort:
+                             votes-weighted random draw, repeatable
+                             indefinitely -- bump target_n and re-source for
+                             another batch, draw_sample() handles the rest
+  01c_sample_curated.R    -- the "deliberately curated" cohort: the
+                             known-brigaded reference titles, fetched (not
+                             just excluded) under their own sample_source tag
   02_scrape_histograms.R -- per-title vote histogram via IMDb's internal GraphQL
-                             endpoint; caches one .rds per tconst;
-                             fetch_missing() fetches whatever's pending across
-                             every sample CSV on disk, regardless of which wave
-                             added it -- purely file-vs-file, no DB involved
+                             endpoint; caches one .rds per tconst (a structured
+                             status -- ok/no_data/http_error/parse_error, not a
+                             bare tibble, see DECISIONS.md); fetch_missing()
+                             fetches whatever's still unresolved across every
+                             sample CSV on disk -- purely file-vs-file, no DB
+  migrate_histogram_cache_schema_once.R -- ONE-TIME migration for cache files
+                             written before the status field existed; safe to
+                             re-run, no-ops on anything already migrated
   03_fit_models.R         -- M0-M3 model definitions + MLE fitting harness;
                              reads from the warehouse (db_read_histograms())
   04_compare_models.R     -- AIC/BIC win tables, nested LRTs, example overlay plot
@@ -153,7 +215,7 @@ R/
 app.R                     -- Shiny browser: pick a title, see all 4 fits + params
 report.qmd                -- Quarto write-up, sources the above
 reference/
-  known_brigaded_titles.csv -- hand-curated, citation-checked exclusion list
+  known_brigaded_titles.csv -- hand-curated, citation-checked reference list
                                 (tracked in git -- this is curated reference
                                 content, not regenerable derived data)
 data/
@@ -163,7 +225,11 @@ data/
   raw/histograms/*.rds     -- the actual per-title histogram cache (operational
                                source of truth -- one file per attempted fetch)
   processed/*sample_titles*.csv -- the actual title-sample records (operational
-                               source of truth, one CSV per wave, matched by
+                               source of truth, one CSV per cohort/draw --
+                               core_sample_titles.csv, tv_topup_sample_titles.csv,
+                               representative_sample_titles.csv,
+                               curated_brigaded_sample_titles.csv, and any
+                               timestamp-suffixed re-draws -- matched by
                                naming convention, not registered anywhere)
   processed/               -- also holds fitted results, plots (derived, not
                                committed -- see .gitignore)
@@ -171,43 +237,65 @@ data/
 
 ## How to run
 
+**If you have cache files from before the fetch-status fix** (i.e. any
+`.rds` in `data/raw/histograms/` written before `fetch_result()`/`status`
+existed -- see DECISIONS.md), run the one-time migration FIRST, once,
+before anything below:
+
+```r
+source("R/migrate_histogram_cache_schema_once.R")  # safe to re-run --
+                                     # no-ops on anything already migrated
+```
+
 In order, from the project root, in a fresh R session:
 
 ```r
-source("R/01_get_title_list.R")     # ~1-2 min, downloads ~250MB total; also
-                                     # downloads title.episode.tsv.gz now.
-                                     # Watch the console for any "no match"/
+source("R/01a_sample_core.R")       # sources 01_build_universe.R first --
+                                     # ~1-2 min, downloads ~250MB total,
+                                     # including title.episode.tsv.gz. Watch
+                                     # the console for any "no match"/
                                      # "ambiguous match" warnings from the
-                                     # known-brigaded exclusion step -- an
+                                     # known-brigaded resolution step -- an
                                      # unresolved entry silently excludes
-                                     # nothing rather than erroring. Writes
-                                     # data/processed/bakeoff_sample_titles.csv
-                                     # -- no database touched here at all.
+                                     # nothing rather than erroring. Draws
+                                     # "core" and "tv_topup" (see
+                                     # data/processed/core_sample_titles.csv,
+                                     # tv_topup_sample_titles.csv) -- no
+                                     # database touched here at all.
 source("R/02_scrape_histograms.R")  # then manually: run_smoke_test() first!
                                      # inspect the printed histograms before
                                      # trusting the parser at scale, then
-                                     # run_full_batch() (each result lands as
-                                     # its own .rds file in
-                                     # data/raw/histograms/ -- no DB, no
-                                     # compile step)
-source("R/01b_wave2_sample.R")      # optional second wave: a votes-weighted
-                                     # random draw, excluding every tconst in
-                                     # every *sample_titles*.csv already on
-                                     # disk, written already in its final
-                                     # shuffled fetch order; then
                                      # run_full_batch(sample_csv =
-                                     #   "data/processed/wave2_sample_titles.csv",
-                                     #   min_delay = 0.75, max_delay = 1.5)
-                                     # -- faster pacing than wave 1's default,
-                                     # reasonable given wave 1 ran clean; see
-                                     # DECISIONS.md
+                                     #   "data/processed/core_sample_titles.csv")
+                                     # -- each result lands as its own .rds
+                                     # file in data/raw/histograms/, no DB,
+                                     # no compile step
+source("R/01b_sample_representative.R")  # optional: a votes-weighted random
+                                     # draw across everything, excluding
+                                     # every tconst already in any
+                                     # *sample_titles*.csv on disk, written
+                                     # already in its final shuffled fetch
+                                     # order; re-run any time later (bump
+                                     # target_n) for another batch -- then
+                                     # run_full_batch(sample_csv =
+                                     #   attr(representative_sample, "path"),
+                                     #   min_delay = 0.25, max_delay = 0.75)
+                                     # -- faster pacing than the core batch's
+                                     # default, reasonable given every batch
+                                     # so far has run clean; see DECISIONS.md
+source("R/01c_sample_curated.R")    # optional: fetches the known-brigaded
+                                     # reference titles themselves (tagged
+                                     # sample_source = "curated_brigaded"),
+                                     # so they can be compared against the
+                                     # rest of the sample instead of only
+                                     # ever being excluded from it
 # fetch_missing()                   # the general "I added more titles, go
                                      # fetch whatever's pending" entry point
-                                     # for wave 3+ / ad-hoc top-ups later --
-                                     # write a new *sample_titles*.csv
-                                     # (excluding read_all_sample_titles())
-                                     # and call this; purely file-vs-file,
-                                     # no database involved
+                                     # for anything above, or an ad-hoc
+                                     # top-up later -- write a new
+                                     # *sample_titles*.csv (excluding
+                                     # read_all_sample_titles()) and call
+                                     # this; purely file-vs-file, no DB
 rehydrate_db()                      # R/00_db.R -- the ONE explicit step that
                                      # builds/refreshes the DuckDB warehouse
                                      # from every sample CSV + cached
