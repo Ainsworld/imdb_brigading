@@ -79,6 +79,22 @@ histogram_final_statuses <- c("ok", "no_data")
 ## the same risk exists, less likely but not impossible, for any other
 ## column too (e.g. a titles-only-numbers-by-coincidence primaryTitle in a
 ## very small cohort).
+##
+## `fetch_order` is deliberately NOT in this pinned list. It's a newer
+## column (added when 01/01b/01c were refactored around draw_sample(),
+## 00_sampling.R) -- older sample CSVs written before that genuinely don't
+## have it (e.g. a leftover bakeoff_sample_titles.csv from before the
+## sampling refactor, still real, still load-bearing data, not something
+## to delete just because its schema predates a column). Pinning it here
+## would make read_csv() warn "named parsers don't match the column
+## names" on every such file. Instead: left unpinned (guessed when
+## present, which is safe -- every file that has it uses plain small
+## integers, no cross-file type conflict risk) and explicitly backfilled
+## with NA when a file doesn't have it at all. Nothing downstream
+## currently depends on fetch_order's value (the actual fetch order is
+## the CSV's own row order, which draw_sample() now explicitly arranges
+## by fetch_order before writing -- see 00_sampling.R), so an NA here for
+## old rows is a non-issue, not a silent data-quality problem.
 sample_titles_col_types <- cols(
   tconst        = col_character(),
   titleType     = col_character(),
@@ -88,14 +104,17 @@ sample_titles_col_types <- cols(
   genres        = col_character(),
   averageRating = col_double(),
   numVotes      = col_double(),
-  sample_source = col_character(),
-  fetch_order   = col_integer()
+  sample_source = col_character()
 )
 
 read_all_sample_titles <- function() {
   files <- Sys.glob(samples_glob)
   if (length(files) == 0) return(tibble())
-  map_dfr(files, ~ read_csv(.x, col_types = sample_titles_col_types)) |>
+  map_dfr(files, function(f) {
+    df <- read_csv(f, col_types = sample_titles_col_types)
+    if (!"fetch_order" %in% names(df)) df$fetch_order <- NA_integer_
+    df
+  }) |>
     distinct(tconst, .keep_all = TRUE)
 }
 
@@ -134,7 +153,7 @@ read_all_cached_histograms <- function() {
   })
 }
 
-#' Which known tconsts (from every sample CSV on disk) still need a fetch
+#' Which known titles (from every sample CSV on disk) still need a fetch
 #' attempt -- i.e. don't yet have a FINAL cache result (see
 #' histogram_is_cached() above). Purely file-vs-file -- this is what
 #' scraping itself uses to decide what's left to fetch (fetch_missing() in
@@ -143,10 +162,16 @@ read_all_cached_histograms <- function() {
 #' for analysis-side diagnostics -- that one's a convenience query against
 #' whatever the warehouse was last rehydrated from, not something scraping
 #' should depend on.)
+#'
+#' Returns tconst + primaryTitle (not just a bare tconst vector) so
+#' fetch_missing() can print a human-readable progress line per title
+#' rather than a bare ID -- see 02_scrape_histograms.R.
 titles_missing_histograms_from_files <- function() {
   all_titles <- read_all_sample_titles()
-  if (nrow(all_titles) == 0) return(character())
-  all_titles$tconst[!vapply(all_titles$tconst, histogram_is_cached, logical(1))]
+  if (nrow(all_titles) == 0) return(tibble(tconst = character(), primaryTitle = character()))
+  all_titles |>
+    filter(!vapply(tconst, histogram_is_cached, logical(1))) |>
+    select(tconst, primaryTitle)
 }
 
 #' Every cached fetch's status/detail/fetched_at, one row per tconst,

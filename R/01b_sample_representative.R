@@ -45,8 +45,8 @@ representative_sample <- draw_sample(candidates, sample_pps, "representative", n
 message(
   "Representative sample: drew ", nrow(representative_sample), " titles (",
   sum(representative_sample$titleType == "movie"), " movies, ",
-  sum(representative_sample$titleType == "tvEpisode"), " tv episodes, ",
-  round(100 * mean(representative_sample$titleType == "tvEpisode")), "% tv). ",
+  sum(representative_sample$titleType %in% show_title_types), " shows, ",
+  sum(representative_sample$titleType == "tvEpisode"), " tv episodes). ",
   "Vote counts range from ", scales::comma(min(representative_sample$numVotes)),
   " to ", scales::comma(max(representative_sample$numVotes)),
   " (median ", scales::comma(round(median(representative_sample$numVotes))), ")."

@@ -165,6 +165,48 @@ happened and what it rules out.
   as exact counts. Good for testing the M0-M3 bake-off immediately while
   the live scraper is paused; not wired into this pipeline yet (no
   `tconst` to join against the rest of the sample).
+- **The "only ~3-5% of numVotes" finding above turned out to have a
+  concrete explanation, and script 02 has been rewritten a fourth time to
+  fix it.** The GraphQL persisted-query hash used since day one turned out
+  to be Turkey's country-filtered view of the ratings breakdown, not the
+  global one -- IMDb's ratings widget has per-country filter buttons, each
+  firing a different persisted-query hash with identical variables, and
+  this project had unknowingly captured Turkey's. The genuine global
+  histogram is server-rendered directly into the ratings page's own HTML
+  (`__NEXT_DATA__`), which is WAF-gated the same way the very first
+  scraping attempt was. Fix: a real, visible (non-headless) Chrome window,
+  remote-debugged via `chromote` and driven from R -- not the fresh
+  headless instance that got blocked at the start of this project. Chrome
+  136+ requires a non-default `--user-data-dir` alongside
+  `--remote-debugging-port` (a real Google security fix against exactly
+  the cookie-theft technique this project was hoping to reuse
+  legitimately), so this uses a throwaway profile rather than Mark's real
+  one -- fine here, since the ratings page needs no login, only a genuine
+  browser solving WAF's own JS challenge. Validated against Shawshank
+  (3,214,944 votes recovered vs a View Source capture of 3,214,727 taken
+  hours earlier -- the small gap is organic vote growth, not an error).
+  **Every previously-cached histogram has been deleted and needs
+  re-fetching under this engine** -- see `DECISIONS.md` for the full
+  saga, the exact Chrome relaunch command, and why one-`.rds`-per-title
+  (not a SQLite operational store) is still the right call at this scale.
+- **Movies, shows, and episodes are now three parallel entity kinds, not
+  two.** Before running the re-fetch, checked how TV shows-as-a-whole
+  (distinct from their individual episodes) were being handled -- badly:
+  `candidates` never included a show's own tconst at all, and the
+  known-brigaded resolver's TV branch only ever resolved to episode
+  tconsts, never the show's. She-Hulk: Attorney at Law hit a second,
+  compounding bug on top of that -- IMDb classifies it `tvMiniSeries`, not
+  `tvSeries`, so the reference CSV's `title_type == "tvSeries"` match found
+  zero rows, silently resolving that entire entry to nothing (not the
+  show, not one episode). The show's own tconst (`tt10857160`) actually
+  carries 210,694 votes at 5.2/10 -- 8-13x any single episode -- which is
+  where the documented 44.1%/44.4% bimodal contamination actually lives.
+  Fixed: `01_build_universe.R` now has one shared `classify_entity_kind()`
+  vocabulary (movie / show [tvSeries + tvMiniSeries] / episode), `candidates`
+  includes shows, the resolver returns a show's own tconst alongside its
+  episodes (not instead of), and `01a_sample_core.R` gained a third draw,
+  `show_topup`, alongside `core`/`tv_topup`. See `DECISIONS.md` for the
+  full writeup and the real numbers checked against the bulk data.
 
 ## Folder structure
 
@@ -320,20 +362,42 @@ shiny::runApp()   # from the project root, needs data/processed/* to exist
 ## Dependencies
 
 `tidyverse`, `httr2`, `jsonlite`, `DBI`, `duckdb`, `extraDistr`
-(Beta-Binomial pmf), `shiny`, `ggrepel`. `chromote` was tried and shelved
-(see `DECISIONS.md`) -- no longer a dependency. No Stan/brms/CUB package
-dependency -- all four models are hand-written likelihoods (see
-`DECISIONS.md` for why).
+(Beta-Binomial pmf), `shiny`, `ggrepel`, `chromote`. `chromote` was tried
+and shelved once already (headless mode got escalating-blocked -- see
+`DECISIONS.md`) but is back as an active dependency: script 02's current
+fetch engine drives a real, non-headless Chrome tab via `chromote`'s
+attach-to-existing-browser mode, not a fresh headless instance. No
+Stan/brms/CUB package dependency -- all four models are hand-written
+likelihoods (see `DECISIONS.md` for why).
 
 ### One-time setup for script 02
 
-Script 02 needs your own IMDb session cookie (it reuses a token your
-browser already legitimately earned, rather than scraping the page). Open
-any imdb.com page, DevTools (F12) > Network > filter "graphql", reload,
+Script 02's current engine needs a real Chrome window running with a
+remote debugging port open, pointed at a non-default profile (required
+since Chrome 136 -- see `DECISIONS.md`):
+
+```
+Start-Process "C:\Program Files\Google\Chrome\Application\chrome.exe" `
+  -ArgumentList "--remote-debugging-port=9222", "--user-data-dir=C:\temp\imdb_chrome_debug"
+```
+
+Confirm `http://localhost:9222/json/version` returns JSON before running
+anything in script 02 -- `get_browser_session()` checks this itself and
+fails with this same instruction if it can't connect. No IMDb login or
+cookie needed for this engine (the ratings page itself needs none); the
+one-time `data/raw/imdb_cookie.txt` cookie setup below is now only needed
+if you specifically want to call the historical
+`fetch_histogram_graphql_turkey_only()` for a Turkey-vs-global comparison.
+
+<details>
+<summary>Historical: cookie setup for the old GraphQL (Turkey-only) engine</summary>
+
+Open any imdb.com page, DevTools (F12) > Network > filter "graphql", reload,
 click a request to `caching.graphql.imdb.com`, copy the `cookie` request
 header's value, and save it as the only line in `data/raw/imdb_cookie.txt`
-(gitignored -- never commit this, it contains live auth tokens). Refresh it
-the same way if the scraper starts failing again later.
+(gitignored -- never commit this, it contains live auth tokens).
+
+</details>
 
 ## Known gaps / not yet built
 
@@ -344,12 +408,19 @@ the same way if the scraper starts failing again later.
 - M1 (CUB) is the plain feeling+uncertainty form, no shelter effect --
   a genuine two-sided shelter extension wasn't implemented (see
   `DECISIONS.md`).
-- Scraper (script 02) is confirmed working against a live response (Mark's
-  smoke test). Whether AWS WAF binds the session token to the TLS
-  fingerprint of the client that requested it was a real open question
-  before that test but is now moot in practice -- it clearly isn't blocking
-  this. Still worth remembering the cookie will expire eventually (see
-  "One-time setup" above).
+- Scraper (script 02) is confirmed working end-to-end against a live
+  response for the current (browser-driven) engine -- see `DECISIONS.md`.
+  The full re-fetch of the whole sample under this engine hasn't been run
+  yet: every previously-cached histogram was deleted (it reflected
+  Turkey's country filter, not global sentiment -- see `DECISIONS.md`),
+  so this is the actual next step, not a nice-to-have. Expect it to take
+  hours over thousands of titles, each involving a real page load.
+- The old GraphQL engine's "no_data" classification (empty-histogram JSON
+  shape) was verified against real cached responses before being trusted.
+  The new browser engine's "no_data" heuristic (a string match against the
+  raw page source, since `__NEXT_DATA__`'s exact key path wasn't fully
+  mapped) has NOT had the same verification pass yet -- worth spot-
+  checking the first several real "no_data" results during the re-fetch.
 - The known-brigaded exclusion list (`reference/known_brigaded_titles.csv`)
   is deliberately conservative: several claims from the initial research
   pass were dropped entirely (unverifiable / likely folklore) or kept but

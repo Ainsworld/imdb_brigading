@@ -5,71 +5,60 @@
 ## bulk datasets, so it's the one part exposed to IMDb's Conditions of Use
 ## scraping clause -- see DECISIONS.md for Mark's stated position on that.
 ##
-## HOW THIS WORKS NOW: direct GraphQL call, not page-scraping
+## HOW THIS WORKS NOW: a real, remote-debugged browser tab reading the
+## page's own server-rendered data -- NOT the GraphQL hash below anymore
 ## --------------------------------------------------------------------------
-## Two earlier approaches were tried and both hit AWS WAF Bot Control on
-## https://www.imdb.com/title/{tconst}/ratings/ :
-##   1. httr2 plain HTTP GET -- empty body, then (after better headers) a
-##      body that parsed as HTML but had no real __NEXT_DATA__ content.
-##   2. chromote headless Chrome -- an escalating block (hung requests, then
-##      a bare, unbranded 403 Forbidden).
+## This is the THIRD engine this file has used, and the previous one
+## (fetch_histogram_graphql_turkey_only(), kept below for the historical
+## record) turned out to be silently wrong in a way worth understanding
+## before trusting this one: it worked, returned clean 200s, produced
+## plausible-looking 10-row histograms -- and every single one of them was
+## Turkey's country-filtered vote count, not the global histogram. See
+## DECISIONS.md ("The global histogram was never what we were fetching")
+## for the full saga; the short version:
 ##
-## Mark then captured the actual browser request the ratings page's voter-
-## segment tabs make, via Chrome DevTools Network tab. It's a GET to a
-## *separate* host IMDb's own site (and apps) use for data, not the WAF-
-## gated HTML delivery:
+##   - IMDb's ratings-breakdown widget has country-filter buttons (USA, UK,
+##     etc.), each firing a GraphQL request with the SAME operationName and
+##     variables but a DIFFERENT persisted-query sha256 hash. The hash this
+##     project captured and used from day one was Turkey's filter --
+##     confirmed by comparing it against the page's own
+##     `ratingsSummaryByCountry` breakdown (151,838 votes vs Turkey's
+##     151,847, essentially exact).
+##   - The genuine global histogram is server-rendered directly into the
+##     ratings page's own HTML (`__NEXT_DATA__`), not fetched via any
+##     separate GraphQL call at all.
+##   - That page is WAF-gated (the same AWS WAF Bot Control block that
+##     caused this project's original pivot away from page-scraping,
+##     months ago). A plain httr2 GET fails even with a cookie earned by a
+##     real browser session -- confirmed twice, including with a cookie
+##     captured from that exact page. The token appears bound to something
+##     a plain HTTP client can't reproduce (TLS/HTTP fingerprint, unproven
+##     but the leading candidate).
+##   - The fix: a REAL, visible (non-headless) Chrome window, remote-
+##     debugged via chromote and driven from R. Since Chrome 136 (March
+##     2025), `--remote-debugging-port` is silently ignored unless paired
+##     with a non-default `--user-data-dir` (a real Google security fix,
+##     aimed at stopping exactly the cookie-theft technique this project
+##     was trying to use legitimately) -- so this uses a fresh, throwaway
+##     profile rather than Mark's real one. That's fine here: the ratings
+##     page needs no login, only a genuine browser solving WAF's JS
+##     challenge, which a real (headless=FALSE) window does on its own,
+##     the same way it did for Mark manually. A fully headless chromote
+##     instance was tried right at the project's start and hit an
+##     escalating block -- a different, harder failure mode this avoids by
+##     construction, not by luck.
 ##
-##   https://caching.graphql.imdb.com/
-##     ?operationName=TitleFilteredHistogramData
-##     &variables={"locale":"en-US","tconst":"tt4154664"}
-##     &extensions={"persistedQuery":{"sha256Hash":"c71d563878017cde156ab1bdc06ff541ef95f26aaff95c655a90acde02a20f22","version":1}}
+## PRACTICAL SETUP (see DECISIONS.md for the full walkthrough): Chrome must
+## already be running with a remote debugging port open before any of the
+## fetch_histogram_browser()-based functions below will work:
 ##
-## This is an Apollo "persisted query" -- instead of sending the GraphQL
-## query text, the client sends its sha256 hash (above) plus an
-## operationName and the actual variables (just locale + tconst). The
-## response was small (745 bytes) and 200 OK.
+##   Start-Process "C:\Program Files\Google\Chrome\Application\chrome.exe" `
+##     -ArgumentList "--remote-debugging-port=9222", "--user-data-dir=C:\temp\imdb_chrome_debug"
 ##
-## Crucially, that request still carried an `aws-waf-token` cookie -- so
-## this does NOT bypass the WAF; it reuses a token *already earned* by
-## Mark's real browser session when he loaded the site normally. That's a
-## materially different thing from what was tried before: this isn't
-## spoofing a fingerprint or pretending to be a browser that never existed,
-## it's automating a request Mark's own already-authenticated session is
-## already entitled to make, instead of clicking through it 500 times by
-## hand. Worth being explicit about that distinction rather than letting it
-## pass silently -- see DECISIONS.md.
-##
-## WHAT THIS MEANS PRACTICALLY: no chromote, no headless browser. Just
-## httr2, with Mark's session cookie supplied from a local, gitignored file
-## (never hardcoded, never committed -- it contains live auth tokens).
-##
-## CAVEATS, stated plainly rather than assumed away:
-##   - The cookie/token will expire eventually (unknown TTL). When requests
-##     start failing again, refresh it: open any imdb.com page in the
-##     browser, open DevTools > Network, filter "graphql", reload, click
-##     any request to caching.graphql.imdb.com, copy the `cookie` request
-##     header value, and overwrite data/raw/imdb_cookie.txt with it.
-##   - It's possible (not confirmed either way) that AWS WAF binds the
-##     token to the TLS fingerprint of the client that requested it, in
-##     which case a plain httr2 client presenting a *different* fingerprint
-##     could still get rejected even with a valid-looking cookie. This has
-##     NOT been tested yet -- run_smoke_test() first and read the output
-##     before trusting it at scale. If it fails this way, the fallback is
-##     automating Mark's actual already-running browser (chromote can
-##     attach to an existing Chrome/Edge instance via
-##     --remote-debugging-port rather than launching a fresh one) so
-##     requests genuinely come from the browser that earned the token --
-##     not yet built, since it's extra complexity worth trying only if the
-##     simpler approach here actually fails.
-##   - Still be polite: this is lighter-weight than fetching a full page,
-##     but keep sequential requests with a real delay (below) rather than
-##     hammering it just because it's cheap.
-##   - The exact JSON shape of the histogram response hasn't been seen yet
-##     (only the response headers were captured, not the body). find_histogram()
-##     doesn't care about exact nesting -- it searches for the
-##     {rating, voteCount} shape wherever it lands -- but read the printed
-##     smoke-test output before trusting it, in case the field names differ
-##     from the __NEXT_DATA__ version (e.g. voteCount vs count).
+## Then confirm http://localhost:9222/json/version returns JSON before
+## running anything here -- get_browser_session() below checks this itself
+## and fails with that same instruction if it can't connect, rather than a
+## bare connection-refused error.
 
 library(tidyverse)
 library(httr2)
@@ -91,9 +80,12 @@ cookie_path <- "data/raw/imdb_cookie.txt"
 # ---- recursive histogram finder -------------------------------------------
 # Looks for the first node in a parsed-JSON list tree that is itself a list
 # of elements each containing both a `rating` and a `voteCount` field.
-# Robust to the field being nested differently than expected; will return
-# NULL (and fetch_histogram() will error loudly) if IMDb renames the fields
-# themselves, rather than silently fitting models to garbage.
+# Robust to the field being nested differently than expected -- shared by
+# BOTH fetch engines below (the GraphQL response tree and the __NEXT_DATA__
+# tree have different shapes around this node, but the node itself looks
+# the same either way). Returns NULL if IMDb renames the fields themselves,
+# rather than silently fitting models to garbage -- each engine treats a
+# NULL here as "not a recognised histogram", not necessarily "no data".
 
 looks_like_histogram <- function(x) {
   is.list(x) && length(x) > 0 &&
@@ -110,7 +102,7 @@ find_histogram <- function(node, depth = 0, max_depth = 25) {
   NULL
 }
 
-# ---- session cookie ---------------------------------------------------------
+# ---- session cookie (historical -- only used by the GraphQL engine below) --
 
 or_none <- function(x) if (is.null(x) || length(x) == 0) "(none)" else x
 
@@ -135,13 +127,17 @@ get_imdb_cookie <- function() {
   cookie
 }
 
-# ---- single-title fetch, via the GraphQL endpoint directly -----------------
-
-## sha256 of the persisted GraphQL query IMDb's own site uses for the
-## per-title ratings breakdown -- captured from a real browser request by
-## Mark, not guessed. If IMDb changes this query, this hash will start
-## returning errors (a clear, loud failure, not silent garbage) and a fresh
-## one will need to be captured the same way.
+# ---- single-title fetch, via the GraphQL endpoint directly (HISTORICAL) ----
+#
+## NOT used by default any more -- see the header comment. This hash turned
+## out to be Turkey's country-filtered view, not the global histogram (see
+## DECISIONS.md). Kept, not deleted, for two reasons: (1) it's a real,
+## working way to fetch one specific country's histogram, which is a
+## genuinely interesting comparison to have kept around (Turkey vs global,
+## for the exact titles that motivated this whole investigation), and (2)
+## deleting the code that led to a wrong conclusion would also delete the
+## evidence of *how* it was wrong -- worth keeping visible rather than
+## quietly tidied away.
 histogram_query_hash <- "c71d563878017cde156ab1bdc06ff541ef95f26aaff95c655a90acde02a20f22"
 
 user_agent_string <- paste(
@@ -177,9 +173,13 @@ fetch_result <- function(tconst, status, detail = NA_character_, data = NULL) {
   list(tconst = tconst, status = status, detail = detail, fetched_at = Sys.time(), data = data)
 }
 
-#' Fetch and parse the ratings histogram for one title via IMDb's own
-#' internal GraphQL endpoint, reusing a real, already-authenticated browser
-#' session cookie rather than trying to pass the WAF challenge from scratch.
+#' HISTORICAL -- not used by default (see header comment). Fetches ONE
+#' COUNTRY'S filtered histogram (Turkey's, specifically -- see
+#' `histogram_query_hash` above) via IMDb's internal GraphQL endpoint,
+#' reusing a real, already-authenticated browser session cookie. Kept
+#' working and callable directly (e.g. `fetch_histogram_graphql_turkey_only("tt0111161")`)
+#' for anyone who wants a Turkey-vs-global comparison -- just doesn't feed
+#' the main cache/batch functions below any more.
 #'
 #' Always returns a structured `fetch_result()` (see above) rather than
 #' throwing on an expected failure shape -- only a genuinely unanticipated
@@ -190,7 +190,7 @@ fetch_result <- function(tconst, status, detail = NA_character_, data = NULL) {
 #' @param tconst              IMDb title id, e.g. "tt0111161"
 #' @param verbose_on_failure  print/save diagnostics for anything that
 #'                            isn't the confirmed "no_data" case
-fetch_histogram <- function(tconst, verbose_on_failure = TRUE) {
+fetch_histogram_graphql_turkey_only <- function(tconst, verbose_on_failure = TRUE) {
   cookie <- get_imdb_cookie()
 
   variables_json <- toJSON(list(locale = "en-US", tconst = tconst), auto_unbox = TRUE)
@@ -289,57 +289,286 @@ fetch_histogram <- function(tconst, verbose_on_failure = TRUE) {
   fetch_result(tconst, "ok", data = df)
 }
 
+# ---- single-title fetch, via a real remote-debugged browser tab (CURRENT) --
+
+browser_debug_dir <- file.path(debug_dir, "browser_fetch")
+dir.create(browser_debug_dir, recursive = TRUE, showWarnings = FALSE)
+
+## The whole point of chromote's "attach to an existing browser" mode
+## (rather than launching a fresh one per fetch) is that solving WAF's JS
+## challenge and loading the page has real latency (seconds), so reusing
+## ONE tab for the whole batch matters -- reconnecting per-title would
+## re-pay that cost every single time for no reason. This little
+## environment holds the live ChromoteSession across calls within one R
+## session; `browser_session_env$session <- NULL` (via close_browser_session())
+## is the deliberate way to force a fresh reconnect if the tab or Chrome
+## process itself ever dies mid-batch.
+browser_session_env <- new.env()
+
+#' Connect to (or reuse) a ChromoteSession attached to an already-running,
+#' remote-debugged Chrome -- see the header comment for the exact launch
+#' command. Fails loudly with that same instruction rather than a bare
+#' "connection refused" if Chrome isn't reachable yet.
+get_browser_session <- function(port = 9222, host = "localhost") {
+  if (!is.null(browser_session_env$session)) {
+    still_alive <- tryCatch(browser_session_env$session$parent$is_alive(), error = function(e) FALSE)
+    if (isTRUE(still_alive)) return(browser_session_env$session)
+    browser_session_env$session <- NULL
+  }
+
+  if (!requireNamespace("chromote", quietly = TRUE)) {
+    stop("Run install.packages(\"chromote\") first.")
+  }
+
+  reachable <- tryCatch({
+    request(paste0("http://", host, ":", port, "/json/version")) |> req_perform()
+    TRUE
+  }, error = function(e) FALSE)
+
+  if (!reachable) {
+    stop(
+      "Can't reach Chrome's remote debugging port at ", host, ":", port, ".\n\n",
+      "Relaunch Chrome pointed at a NON-DEFAULT profile -- required since Chrome 136, ",
+      "which silently ignores --remote-debugging-port against the default profile ",
+      "(a real security fix, see DECISIONS.md):\n\n",
+      "  Start-Process \"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\" ",
+      "-ArgumentList \"--remote-debugging-port=", port, "\", \"--user-data-dir=C:\\temp\\imdb_chrome_debug\"\n\n",
+      "Then confirm http://", host, ":", port, "/json/version returns JSON before retrying."
+    )
+  }
+
+  rc <- chromote::ChromeRemote$new(host = host, port = port)
+  r  <- chromote::Chromote$new(browser = rc)
+  session <- r$new_session()
+  browser_session_env$session <- session
+  message("Connected to Chrome at ", host, ":", port, " -- opened a new tab, reused for the rest of this session.")
+  session
+}
+
+#' Deliberately drop the cached session (e.g. after a crash, or to force a
+#' clean reconnect). Does NOT close Mark's Chrome window itself -- just this
+#' R session's reference to it.
+close_browser_session <- function() {
+  if (!is.null(browser_session_env$session)) {
+    tryCatch(browser_session_env$session$close(), error = function(e) NULL)
+    browser_session_env$session <- NULL
+  }
+}
+
+#' Pull the __NEXT_DATA__ script tag's JSON content out of a raw DOM
+#' snapshot and parse it -- this is where the ratings page server-renders
+#' the real global histogram (see header comment / DECISIONS.md). Returns
+#' NULL (not an error) if the tag isn't present at all, e.g. still on a WAF
+#' challenge page.
+extract_next_data <- function(html) {
+  m <- str_match(html, '<script id="__NEXT_DATA__"[^>]*>(.*?)</script>')
+  if (is.na(m[1, 2])) return(NULL)
+  tryCatch(fromJSON(m[1, 2], simplifyVector = FALSE), error = function(e) NULL)
+}
+
+#' Fetch and parse the ratings histogram for one title by navigating a
+#' real, remote-debugged Chrome tab to the ratings page and reading the
+#' __NEXT_DATA__ payload it's server-rendered into -- the genuine global
+#' histogram, not one country's filter (see header comment).
+#'
+#' Polls briefly for the WAF JS challenge to resolve itself (a real browser
+#' executes challenge.js and reloads on its own -- this just waits for
+#' that rather than reading the DOM too early), same approach validated
+#' interactively via R/diagnose_chromote_attach.R.
+#'
+#' The "no_data" classification here is a NEWER, less-tested heuristic than
+#' the GraphQL engine's (which checked an exact, JSON-tree path). It looks
+#' for the literal confirmed-empty substring `"aggregateRatingsBreakdown":
+#' {"histogram":{}` in the raw page source, since __NEXT_DATA__'s exact key
+#' path is deeply nested and wasn't fully mapped out. This is a reasonable
+#' bet (Next.js's own JSON serialisation is machine-generated and
+#' consistent, not hand-formatted) but genuinely UNVALIDATED against a real
+#' low-vote title -- spot-check the first several "no_data" results by eye
+#' (the saved debug HTML) before trusting this at scale, the same
+#' discipline this project applied to the GraphQL engine's own no_data
+#' shape before trusting it (see DECISIONS.md).
+#'
+#' @param tconst            IMDb title id, e.g. "tt0111161"
+#' @param port              chromote remote-debugging port (see
+#'                           get_browser_session())
+#' @param max_wait_seconds  how long to keep polling for the WAF challenge
+#'                           to resolve / the page to finish rendering
+#'                           before giving up
+#' @param poll_seconds      delay between DOM re-checks while waiting
+fetch_histogram_browser <- function(tconst, port = 9222, max_wait_seconds = 20,
+                                     poll_seconds = 2, verbose_on_failure = TRUE) {
+  session <- get_browser_session(port = port)
+  url <- paste0("https://www.imdb.com/title/", tconst, "/ratings/")
+
+  nav_ok <- tryCatch({ session$Page$navigate(url, wait_ = TRUE); TRUE },
+                      error = function(e) FALSE)
+  if (!nav_ok) {
+    close_browser_session()
+    return(fetch_result(tconst, "error", "chromote navigation failed -- tab/Chrome may have closed; will reconnect next call"))
+  }
+
+  waited <- 0
+  repeat {
+    html <- tryCatch(session$Runtime$evaluate("document.documentElement.outerHTML")$result$value,
+                      error = function(e) NA_character_)
+    if (is.na(html)) {
+      close_browser_session()
+      return(fetch_result(tconst, "error", "couldn't read DOM -- tab/Chrome may have closed; will reconnect next call"))
+    }
+
+    next_data <- extract_next_data(html)
+    if (!is.null(next_data)) {
+      hist_node <- find_histogram(next_data)
+      if (!is.null(hist_node)) {
+        df <- map_dfr(hist_node, ~ tibble(rating = as.integer(.x$rating), vote_count = as.integer(.x$voteCount))) |>
+          mutate(tconst = tconst, .before = 1)
+        return(fetch_result(tconst, "ok", data = df))
+      }
+    }
+
+    is_challenge <- str_detect(html, fixed("gokuProps")) || str_detect(html, fixed("AwsWafIntegration"))
+    is_confirmed_empty <- str_detect(html, fixed('"aggregateRatingsBreakdown":{"histogram":{}'))
+    if (!is_challenge && is_confirmed_empty) {
+      return(fetch_result(
+        tconst, "no_data",
+        "Page loaded (not a WAF challenge) with an explicitly empty histogram object -- likely below IMDb's activity threshold"
+      ))
+    }
+
+    if (waited >= max_wait_seconds) {
+      debug_path <- file.path(browser_debug_dir, paste0(tconst, ".html"))
+      if (verbose_on_failure) {
+        writeLines(html, debug_path)
+        message("Gave up on ", tconst, " after ", waited, "s -- DOM saved to ", debug_path)
+      }
+      return(fetch_result(
+        tconst,
+        if (is_challenge) "waf_blocked" else "parse_error",
+        if (is_challenge) paste0("WAF challenge never resolved within ", max_wait_seconds, "s")
+        else paste0("Unrecognised page shape after ", max_wait_seconds, "s -- saved to ", debug_path)
+      ))
+    }
+    Sys.sleep(poll_seconds)
+    waited <- waited + poll_seconds
+  }
+}
+
 # ---- polite batch fetch with caching --------------------------------------
 
-## This is a small, single GraphQL call rather than a full page load, so it
-## doesn't need the very long delays the chromote/page-load approach did --
-## but keep a real delay anyway. Hammering even a lightweight endpoint at a
-## rate no human session would produce is exactly the kind of pattern that
-## gets a token/session flagged and invalidated.
-##
-## These defaults (3-6s) are the conservative baseline reasoned through in
-## DECISIONS.md, before there was any real evidence the GraphQL approach
-## would hold up at all. Every batch since has fetched clean at
-## progressively faster pacing (see R/01b_sample_representative.R and
-## DECISIONS.md), each call site passing min_delay/max_delay explicitly
-## rather than this function's own defaults being changed globally --
-## keeping the conservative default here means any *new*, unreviewed call
-## site doesn't silently inherit the faster pacing without a deliberate
-## choice.
+## Unlike the old GraphQL engine (a single lightweight API call), each
+## fetch here is a real page load plus however long it takes the WAF
+## challenge to resolve -- typically a couple of seconds on its own (see
+## R/diagnose_chromote_attach.R's test: ~2s), which already provides real,
+## organic pacing between requests. min_delay/max_delay are kept small by
+## default (1-2s) rather than the old 3-6s -- that was a conservative
+## baseline for a cheap, instant API call with no natural pacing of its
+## own; a full page load already can't go faster than a human browsing
+## session would, so stacking a long artificial delay on top adds little.
+## Still explicit, still overridable per call site -- not zero, since
+## politeness matters regardless of mechanism.
 ##
 ## The cache is one .rds file per tconst in data/raw/histograms/
 ## (histogram_cache_path(), 00_files.R), holding the whole structured
 ## fetch_result() (status/detail/data), not a bare tibble. A title counts
 ## as "already attempted, don't retry" (histogram_is_cached(), 00_files.R)
 ## only once its status is "ok" or "no_data" -- both are genuinely final:
-## a real histogram, or a confirmed empty one. "http_error"/"parse_error"/
-## "error" are NOT final -- histogram_is_cached() returns FALSE for those,
-## so a later fetch_missing() run will retry them rather than treating a
-## transient failure as permanent. This is the fix for a real bug found by
-## auditing wave 2's actual cache: every one of 2,152 "failed" fetches had
-## silently been treated as done, indistinguishable from a genuine block,
-## because the old cache only recorded row count (0 vs 10), not *why*.
+## a real histogram, or a confirmed empty one. "http_error"/"waf_blocked"/
+## "parse_error"/"error" are NOT final -- histogram_is_cached() returns
+## FALSE for those, so a later fetch_missing() run will retry them rather
+## than treating a transient failure as permanent. This is the fix for a
+## real bug found by auditing wave 2's actual cache: every one of 2,152
+## "failed" fetches had silently been treated as done, indistinguishable
+## from a genuine block, because the old cache only recorded row count
+## (0 vs 10), not *why*.
 ##
 ## This is what makes the whole pipeline loosely coupled: this function
 ## doesn't know or care which sample/wave a tconst came from, and nothing
 ## here ever touches a database -- rehydrate_db() (00_db.R) is a wholly
 ## separate, later step that reads whatever's sitting in this cache
 ## directory once someone wants to analyse it.
-fetch_histogram_cached <- function(tconst, min_delay = 3, max_delay = 6) {
-  if (histogram_is_cached(tconst)) return(read_cached_histogram_result(tconst)$data)
+##
+## Progress log: in addition to the per-tconst .rds (the actual source of
+## truth -- this log is purely a convenience, never read by anything else
+## in the pipeline), every attempt appends one line to
+## data/raw/fetch_progress_log.csv. A multi-thousand-title run over a
+## real browser can genuinely take hours; this is for glancing at
+## `tail -f` or reading into a quick `n()`/`count(status)` mid-run without
+## reading and unpacking thousands of .rds files just to check progress.
+progress_log_path <- "data/raw/fetch_progress_log.csv"
 
-  message("Fetching ", tconst, " ...")
-  Sys.sleep(runif(1, min_delay, max_delay))
-
-  result <- tryCatch(
-    fetch_histogram(tconst),
-    error = function(e) fetch_result(tconst, "error", conditionMessage(e))
+log_fetch_progress <- function(result) {
+  entry <- tibble(
+    tconst = result$tconst, status = result$status,
+    detail = or_none(result$detail), fetched_at = result$fetched_at
   )
-  if (result$status %in% c("http_error", "parse_error", "error")) {
-    warning("Failed for ", tconst, " (", result$status, "): ", result$detail)
+  write_csv(entry, progress_log_path, append = file.exists(progress_log_path))
+}
+
+#' Turn one fetch_result() into a single, calm, human-readable line -- the
+#' actual content varies by status, but every branch says something
+#' concrete and non-alarming rather than a bare status code. Deliberately
+#' printed via message() everywhere it's used (never warning()) even for
+#' the non-final statuses -- a WAF challenge not resolving in time, or a
+#' transient HTTP error, is an expected, automatically-retried part of
+#' fetching thousands of titles over a real browser, not something that
+#' should look like something went wrong.
+describe_fetch_result <- function(result, elapsed_secs = NA_real_) {
+  time_str <- if (is.na(elapsed_secs)) "" else sprintf(" (%.1fs)", elapsed_secs)
+  body <- switch(result$status,
+    "ok" = paste0(
+      "ok -- ", nrow(result$data), " rows, ",
+      scales::comma(sum(result$data$vote_count)), " votes"
+    ),
+    "no_data" = "no data (likely below IMDb's activity threshold) -- final, won't retry",
+    "waf_blocked" = "WAF challenge didn't resolve in time -- will retry automatically later",
+    "http_error" = paste0("HTTP error (", or_none(result$detail), ") -- will retry automatically later"),
+    "parse_error" = paste0("unrecognised page shape -- will retry automatically later"),
+    "error" = paste0("couldn't fetch (", or_none(result$detail), ") -- will retry automatically later"),
+    paste0(result$status, " -- ", or_none(result$detail))
+  )
+  paste0(body, time_str)
+}
+
+#' @param engine        one of "browser" (current, global histogram --
+#'                       default) or "graphql_turkey_only" (historical,
+#'                       Turkey-filtered -- see header comment). Exposed
+#'                       here rather than only ever calling
+#'                       fetch_histogram_browser() directly so
+#'                       run_full_batch()/fetch_missing() below can stay
+#'                       engine-agnostic.
+#' @param index, total  this title's position in the current batch, purely
+#'                       for the printed progress line ("[142/3781] ...") --
+#'                       leave as NA outside a batch (e.g. calling this
+#'                       directly) and the line just omits the counter.
+#' @param primary_title  human-readable title, for the same printed line --
+#'                       falls back to just the tconst if not supplied.
+fetch_histogram_cached <- function(tconst, min_delay = 1, max_delay = 2,
+                                    engine = c("browser", "graphql_turkey_only"),
+                                    index = NA_integer_, total = NA_integer_,
+                                    primary_title = NA_character_) {
+  engine <- match.arg(engine)
+  progress_prefix <- if (!is.na(index) && !is.na(total)) paste0("[", index, "/", total, "] ") else ""
+  title_suffix <- if (!is.na(primary_title)) paste0(" \"", primary_title, "\"") else ""
+  line_prefix <- paste0(progress_prefix, tconst, title_suffix, " -- ")
+
+  if (histogram_is_cached(tconst)) {
+    message(line_prefix, "already cached, skipped")
+    return(read_cached_histogram_result(tconst)$data)
   }
 
+  Sys.sleep(runif(1, min_delay, max_delay))
+
+  t0 <- Sys.time()
+  fetch_fn <- if (engine == "browser") fetch_histogram_browser else fetch_histogram_graphql_turkey_only
+  result <- tryCatch(
+    fetch_fn(tconst),
+    error = function(e) fetch_result(tconst, "error", conditionMessage(e))
+  )
+  elapsed <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+
   saveRDS(result, histogram_cache_path(tconst))
+  log_fetch_progress(result)
+  message(line_prefix, describe_fetch_result(result, elapsed))
   result$data
 }
 
@@ -352,14 +581,18 @@ fetch_histogram_cached <- function(tconst, min_delay = 3, max_delay = 6) {
 
 ## NOTE: double-check these tconsts resolve to the intended titles before
 ## relying on them -- they're written from memory, not looked up live.
-smoke_test_tconsts <- c(
-  "tt0111161", # The Shawshank Redemption -- high vote, uncontroversial, unimodal
-  "tt2488496", # Star Wars: The Force Awakens -- large fandom, mild polarity
-  "tt1160419"  # Dune (2021)
+smoke_test_titles <- c(
+  tt0111161 = "The Shawshank Redemption", # high vote, uncontroversial, unimodal
+  tt2488496 = "Star Wars: The Force Awakens", # large fandom, mild polarity
+  tt1160419 = "Dune (2021)"
 )
+smoke_test_tconsts <- names(smoke_test_titles)
 
 run_smoke_test <- function() {
-  results <- map(smoke_test_tconsts, fetch_histogram_cached)
+  n <- length(smoke_test_tconsts)
+  results <- imap(smoke_test_tconsts, ~ fetch_histogram_cached(
+    .x, index = .y, total = n, primary_title = smoke_test_titles[[.x]]
+  ))
   walk2(smoke_test_tconsts, results, function(tc, df) {
     message("---- ", tc, " ----")
     print(df |> arrange(rating))
@@ -368,7 +601,7 @@ run_smoke_test <- function() {
 }
 
 # Uncomment to smoke-test interactively:
-run_smoke_test()
+# run_smoke_test()
 
 # ---- full batch (only run once the smoke test looks right) ----------------
 #
@@ -398,12 +631,18 @@ run_smoke_test()
 ## where `drawn` is what draw_sample() returned for that run. To fetch
 ## across every draw at once regardless of filename, use fetch_missing()
 ## below instead.
-run_full_batch <- function(sample_csv, min_delay = 3, max_delay = 6) {
+run_full_batch <- function(sample_csv, min_delay = 1, max_delay = 2) {
   titles <- read_csv(sample_csv, col_types = sample_titles_col_types)
+  n <- nrow(titles)
 
-  histograms <- map_dfr(
-    titles$tconst,
-    ~ fetch_histogram_cached(.x, min_delay = min_delay, max_delay = max_delay)
+  histograms <- pmap_dfr(
+    list(tconst = titles$tconst, primary_title = titles$primaryTitle, index = seq_len(n)),
+    function(tconst, primary_title, index) {
+      fetch_histogram_cached(
+        tconst, min_delay = min_delay, max_delay = max_delay,
+        index = index, total = n, primary_title = primary_title
+      )
+    }
   )
 
   invisible(histograms)
@@ -428,18 +667,24 @@ run_full_batch <- function(sample_csv, min_delay = 3, max_delay = 6) {
 ## return") for the same reason wave 2's sample CSV is pre-shuffled: an
 ## interrupted run should leave an unbiased-feeling subset of what was
 ## pending, not a subset determined by incidental file-listing order.
-fetch_missing <- function(min_delay = 3, max_delay = 6) {
+fetch_missing <- function(min_delay = 1, max_delay = 2) {
   pending <- titles_missing_histograms_from_files()
-  if (length(pending) == 0) {
+  if (nrow(pending) == 0) {
     message("Nothing pending -- every title in every sample CSV already has a cached histogram file.")
     return(invisible(tibble()))
   }
-  message(length(pending), " titles pending. Fetching in random order...")
-  pending <- sample(pending)
+  n <- nrow(pending)
+  message(n, " titles pending. Fetching in random order...")
+  pending <- pending |> slice_sample(n = n)
 
-  histograms <- map_dfr(
-    pending,
-    ~ fetch_histogram_cached(.x, min_delay = min_delay, max_delay = max_delay)
+  histograms <- pmap_dfr(
+    list(tconst = pending$tconst, primary_title = pending$primaryTitle, index = seq_len(n)),
+    function(tconst, primary_title, index) {
+      fetch_histogram_cached(
+        tconst, min_delay = min_delay, max_delay = max_delay,
+        index = index, total = n, primary_title = primary_title
+      )
+    }
   )
   invisible(histograms)
 }

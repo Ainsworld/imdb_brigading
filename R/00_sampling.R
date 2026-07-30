@@ -176,8 +176,24 @@ draw_sample <- function(pool, strategy, sample_source, ..., seed = NULL) {
   already <- read_all_sample_titles()
   eligible <- if (nrow(already) > 0) pool |> anti_join(already, by = "tconst") else pool
 
+  ## `arrange(fetch_order)` here is not cosmetic -- without it, this was a
+  ## real bug: `fetch_order` got a genuinely shuffled value, but the ROWS
+  ## themselves stayed in whatever order `strategy()` produced (descending
+  ## numVotes for sample_stratified_by_era(), a DIFFERENT independent
+  ## shuffle for sample_pps()'s own internal slice(sample(n()))). Since
+  ## run_full_batch() (02_scrape_histograms.R) just processes the CSV's
+  ## physical row order, not this column's value, the "safe to interrupt"
+  ## property this column exists for was never actually true for the
+  ## core/tv_topup cohorts (fetched strictly highest-votes-first) --
+  ## which is also the real explanation for why the no_data rate looked
+  ## like it "increased over the course of a run": later rows genuinely
+  ## were lower-vote titles, not a random subset of the whole draw. This
+  ## line makes the physical row order match the recorded fetch_order
+  ## column for every strategy, uniformly, so the property is actually
+  ## true from here on.
   selected <- strategy(eligible, ...) |>
-    mutate(sample_source = sample_source, fetch_order = sample(row_number()))
+    mutate(sample_source = sample_source, fetch_order = sample(row_number())) |>
+    arrange(fetch_order)
 
   path <- unique_sample_path(sample_source)
   write_csv(selected, path)

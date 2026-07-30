@@ -62,6 +62,43 @@ episode_path <- file.path(data_raw_dir, "title.episode.tsv.gz")
 
 known_brigaded_path <- file.path(reference_dir, "known_brigaded_titles.csv")
 
+## Three kinds of entity this project scores -- made an explicit, single
+## vocabulary rather than scattering slightly-different `titleType %in%
+## c(...)` checks across `candidates`, the known-brigaded resolver, and
+## each cohort's draw. That inconsistency is exactly how a real bug went
+## unnoticed: the known-brigaded resolver's series-matching branch
+## hardcoded `titleType == "tvSeries"`, but IMDb's own bulk data classifies
+## She-Hulk: Attorney at Law (2022) as `titleType == "tvMiniSeries"` --
+## a distinction with no bearing on how brigading/voting works, but enough
+## to silently zero out that entire reference-list entry (0 tconsts
+## resolved -- not the show, not one episode -- with only an easy-to-miss
+## warning). Mark's framing, after that bug surfaced: there are three
+## parallel things worth scoring, not two --
+##
+##   "movie"   -- titleType == "movie" (e.g. Snow White (2025))
+##   "show"    -- titleType %in% c("tvSeries", "tvMiniSeries") -- the
+##                show's OWN aggregate rating, exactly where a showrunner-
+##                targeted brigading event typically lands (e.g. She-Hulk:
+##                Attorney at Law, 2022 -- 210,694 votes on the SERIES'
+##                own tconst tt10857160, averageRating 5.2, vs any single
+##                episode's few tens of thousands)
+##   "episode" -- titleType == "tvEpisode" (e.g. Breaking Bad's
+##                "Ozymandias", or The Last of Us S1E3)
+##
+## A show's own tconst and its episodes' tconsts are BOTH real, separately
+## rateable things on IMDb -- neither is a summary or roll-up of the
+## other -- so both deserve to be first-class candidates, not just one.
+show_title_types <- c("tvSeries", "tvMiniSeries")
+
+classify_entity_kind <- function(titleType) {
+  case_when(
+    titleType == "movie" ~ "movie",
+    titleType %in% show_title_types ~ "show",
+    titleType == "tvEpisode" ~ "episode",
+    TRUE ~ NA_character_
+  )
+}
+
 min_votes      <- 1000  # need a reasonably populated histogram to fit anything
 year_bin_width <- 10    # decade bins
 year_floor     <- 1950  # bin everything before this into a single "pre-1950" bucket
@@ -175,11 +212,21 @@ episodes <- read_tsv(
 # the only IDs trusted without re-resolving are the handful directly
 # confirmed from a live source in DECISIONS.md (known_tconst pre-filled).
 #
-# Three kinds of row:
-#   - titleType == "movie"    -> match basics directly on title + year
-#   - titleType == "tvSeries" -> match the series in basics, then exclude
-#                                 EVERY episode of it via the episodes table
-#   - titleType == "tvEpisode" -> match the parent series, then look up the
+# Three kinds of row, matching the movie/show/episode entity_kind vocabulary
+# above (the CSV's own `title_type` column uses these same three values --
+# "movie" / "show" / "tvEpisode" -- deliberately NOT IMDb's raw titleType,
+# so a curator never needs to know in advance whether a given show happens
+# to be IMDb-classified as tvSeries or tvMiniSeries; see show_title_types):
+#   - title_type == "movie" -> match basics directly on title + year
+#   - title_type == "show"  -> match the show in basics (titleType %in%
+#                                show_title_types), resolve to BOTH the
+#                                show's own tconst (its own separate,
+#                                real, votable rating -- see entity_kind
+#                                comment above) AND every one of its
+#                                episodes (so both are excluded from the
+#                                "clean" statistical sample, and both get
+#                                fetched by 01c)
+#   - title_type == "tvEpisode" -> match the parent show, then look up the
 #                                 specific season/episode via the episodes
 #                                 table to get that one episode's tconst
 
@@ -202,8 +249,9 @@ resolve_known_brigaded <- function(path = known_brigaded_path, min_confidence = 
   if (nrow(contested) > 0) {
     message(
       nrow(contested), " reference entr", if (nrow(contested) == 1) "y is" else "ies are",
-      " marked below '", min_confidence, "' confidence and NOT excluded from `candidates`: ",
-      paste(contested$entry_id, collapse = ", "), ". Review these by eye if you want them excluded too."
+      " not at '", min_confidence, "' confidence (contested / vote_disparity / etc.) and NOT excluded ",
+      "from `candidates`: ", paste(contested$entry_id, collapse = ", "),
+      ". Review these by eye if you want them excluded too."
     )
   }
   entries <- entries_all |> filter(confidence == min_confidence)
@@ -227,36 +275,75 @@ resolve_known_brigaded <- function(path = known_brigaded_path, min_confidence = 
         return(tibble())
       }
       if (nrow(match) > 1) {
-        warning(entry_id, ": ", nrow(match), " ambiguous matches for '", primary_title, "' (", year, ") -- excluding all of them, but verify by eye.")
+        ## Same title AND same year genuinely collide sometimes -- e.g. "The
+        ## Little Mermaid" (2023) matches BOTH the real Halle Bailey Disney
+        ## release (tt5971474, ~180k votes) and an unrelated 98-minute movie
+        ## sharing the exact title and year (tt27834173, 248 votes). Title +
+        ## year alone isn't always enough. A real brigading controversy
+        ## necessarily involves a title with real audience volume behind it,
+        ## so numVotes is a reasonable, non-arbitrary tie-breaker: take the
+        ## highest-voted match, not all of them (which would silently sweep
+        ## an irrelevant lookalike into the curated sample) and not none of
+        ## them (which would silently drop the real title). Still warns
+        ## loudly either way -- this picks a default, it doesn't hide the
+        ## ambiguity.
+        match <- match |>
+          left_join(ratings |> select(tconst, numVotes), by = "tconst") |>
+          mutate(numVotes = coalesce(numVotes, 0)) |>
+          arrange(desc(numVotes))
+        warning(
+          entry_id, ": ", nrow(match), " matches for '", primary_title, "' (", year, ") -- ",
+          "using highest-vote match (", match$tconst[1], ", ", match$numVotes[1], " votes) over: ",
+          paste0(match$tconst[-1], " (", match$numVotes[-1], " votes)", collapse = ", "),
+          ". Verify by eye; if this picked the wrong one, pre-fill known_tconst for this entry instead."
+        )
+        match <- match |> slice(1)
       }
       return(tibble(entry_id = entry_id, tconst = match$tconst, resolved_title = match$primaryTitle))
     }
 
-    if (title_type %in% c("tvSeries", "tvEpisode")) {
+    if (title_type %in% c("show", "tvEpisode")) {
+      ## Match against BOTH tvSeries and tvMiniSeries (show_title_types) --
+      ## not a hardcoded single titleType. This is the exact fix for the
+      ## She-Hulk bug: it's real, IMDb-classified as tvMiniSeries, and a
+      ## resolver that only accepted "tvSeries" silently matched nothing.
       series_match <- basics |>
-        filter(titleType == "tvSeries", primaryTitle == .env$series_title)
+        filter(titleType %in% show_title_types, primaryTitle == .env$series_title)
       if (nrow(series_match) == 0) {
-        warning(entry_id, ": no tvSeries match for '", series_title, "' -- check spelling in the reference CSV.")
+        warning(entry_id, ": no show match for '", series_title, "' (checked titleType %in% c(",
+                paste(show_title_types, collapse = ", "), ")) -- check spelling in the reference CSV.")
         return(tibble())
       }
       if (nrow(series_match) > 1) {
-        warning(entry_id, ": ", nrow(series_match), " ambiguous series matches for '", series_title, "' -- using all of them, but verify by eye.")
+        warning(entry_id, ": ", nrow(series_match), " ambiguous show matches for '", series_title, "' -- using all of them, but verify by eye.")
       }
 
-      if (title_type == "tvSeries") {
+      if (title_type == "show") {
+        ## Resolve to the show's OWN tconst(s) AND every one of its
+        ## episodes -- not episodes only. The show's own rating is a
+        ## real, separately-votable thing (see entity_kind comment above),
+        ## and for a case like She-Hulk it's specifically where the
+        ## documented contamination landed (210,694 votes on tt10857160
+        ## itself, vs a few tens of thousands on any single episode) --
+        ## resolving to episodes only would have excluded/curated
+        ## everything EXCEPT the one tconst the actual news coverage is
+        ## about.
         eps <- episodes |> filter(parentTconst %in% series_match$tconst)
-        if (nrow(eps) == 0) {
-          warning(entry_id, ": series '", series_title, "' matched but has no episodes in title.episode -- nothing excluded.")
-          return(tibble())
-        }
         ep_titles <- basics |> filter(tconst %in% eps$tconst) |> select(tconst, primaryTitle)
-        return(tibble(entry_id = entry_id, tconst = ep_titles$tconst,
-                       resolved_title = paste0(series_title, " -- ", ep_titles$primaryTitle)))
+        if (nrow(ep_titles) == 0) {
+          warning(entry_id, ": show '", series_title, "' matched (", paste(series_match$tconst, collapse = ", "),
+                   ") but has no episodes in title.episode -- resolving to the show's own tconst only.")
+        }
+        return(tibble(
+          entry_id = entry_id,
+          tconst = c(series_match$tconst, ep_titles$tconst),
+          resolved_title = c(series_match$primaryTitle, paste0(series_title, " -- ", ep_titles$primaryTitle))
+        ))
       } else {
         eps <- episodes |>
           filter(parentTconst %in% series_match$tconst, seasonNumber == .env$season, episodeNumber == .env$episode)
         if (nrow(eps) == 0) {
-          warning(entry_id, ": no S", season, "E", episode, " found for series '", series_title, "' -- check season/episode numbers.")
+          warning(entry_id, ": no S", season, "E", episode, " found for show '", series_title, "' -- check season/episode numbers.")
           return(tibble())
         }
         ep_title <- basics |> filter(tconst %in% eps$tconst) |> select(tconst, primaryTitle)
@@ -290,13 +377,22 @@ write_csv(known_brigaded, file.path(data_proc_dir, "known_brigaded_resolved.csv"
 
 # ---- the pool every statistically-drawn cohort samples from ----------------
 
+## Includes all three entity kinds (movie / show / episode -- see
+## classify_entity_kind() above), not just movie + tvEpisode. Shows'
+## own aggregate tconsts were excluded here entirely until this was fixed
+## alongside the known-brigaded resolver's matching bug -- see
+## DECISIONS.md. A show's own rating routinely carries as much or more
+## vote volume as many movies (She-Hulk: Attorney at Law's own tconst has
+## 210,694 votes), so treating it as a first-class candidate rather than
+## an afterthought matters for `representative` (01b) in particular.
 candidates <- basics |>
-  filter(titleType %in% c("movie", "tvEpisode"), isAdult == "0") |>
+  filter(titleType %in% c("movie", "tvEpisode", show_title_types), isAdult == "0") |>
   select(tconst, titleType, primaryTitle, startYear, genres) |>
   inner_join(ratings, by = "tconst") |>
   filter(numVotes >= min_votes, !is.na(startYear)) |>
   anti_join(known_brigaded, by = "tconst") |>
   mutate(
+    entity_kind = classify_entity_kind(titleType),
     year_bin = if_else(
       startYear < year_floor,
       paste0("pre-", year_floor),

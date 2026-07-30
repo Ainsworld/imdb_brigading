@@ -586,16 +586,55 @@ looks like a plain number, and `read_csv()` guessed *that* file's column
 as double. `map_dfr()` binding both files together then fails outright,
 exactly as reported.
 
-**Fix**: `read_all_sample_titles()` now reads every sample CSV with an
-explicit `col_types` schema (`sample_titles_col_types`, `00_files.R`)
-rather than trusting per-file guessing at all -- pinned for every column,
-not just `year_bin` specifically, since the same failure mode (a column
-that's semantically consistent but happens to look type-ambiguous in a
-small or unusual cohort) could in principle hit any column, not only this
-one. `run_full_batch()` (`02_scrape_histograms.R`) was switched to the
-same explicit schema too, for consistency, even though it only ever reads
-one file at a time and so was never actually exposed to this specific
-bug.
+**Fix, round 1**: `read_all_sample_titles()` was changed to read every
+sample CSV with an explicit `col_types` schema (`sample_titles_col_types`,
+`00_files.R`) rather than trusting per-file guessing at all -- pinned for
+every column, including `fetch_order`, on the assumption every sample CSV
+would have it.
+
+**That assumption was wrong, and round 1 introduced a new (harmless but
+real) warning**: `fetch_order` is a column `draw_sample()` (`00_sampling.R`)
+adds, which didn't exist before the sample-selection refactor. Mark still
+had `bakeoff_sample_titles.csv` on disk -- a genuine, pre-refactor file
+(the combined core+tv_topup draw from before 01/01a/01b/01c were split
+apart) that predates `fetch_order` entirely, and it's the *only* copy of
+that cohort's data (`01a_sample_core.R` hasn't been re-run since the
+split, so `core_sample_titles.csv`/`tv_topup_sample_titles.csv` were never
+actually written -- checked directly: `bakeoff_sample_titles.csv` (750
+titles), `wave2_sample_titles.csv` (3,000), and `curated_brigaded_sample_titles.csv`
+(31) have zero overlapping tconsts and sum to exactly the 3,781 titles
+`rehydrate_db()` reported, so nothing was lost or duplicated -- this
+really is live data, not a stale leftover to delete). Pinning
+`fetch_order` in the schema made `read_csv()` warn "named parsers don't
+match the column names" on that file every time.
+
+**Fix, round 2**: `fetch_order` was removed from the pinned schema
+(everything else stays pinned) and is instead read via normal type
+guessing when present (safe -- every file that has it uses plain small
+integers, no cross-file conflict risk) and explicitly backfilled as `NA`
+when a file doesn't have it at all. Nothing downstream depends on its
+value, so this is a non-issue for old rows, not a silent data-quality
+problem.
+
+**A more important bug, found while fixing this**: `draw_sample()` set
+`fetch_order = sample(row_number())` -- a genuinely shuffled column value
+-- but never actually reordered the *rows* to match it. The physical row
+order stayed whatever `strategy()` produced: descending `numVotes` for
+`sample_stratified_by_era()` (core/tv_topup), or `sample_pps()`'s own
+independent internal shuffle for the representative cohort. Since
+`run_full_batch()` just processes a CSV's rows top to bottom, the
+"interrupted mid-batch still leaves an unbiased subsample" property this
+column exists for was never actually true for core/tv_topup -- and this
+is also the real, root-level explanation for why the `no_data` rate
+looked like it climbed over the course of a fetch run (see the histogram
+fetch failures section above): later rows in that CSV genuinely were
+lower-vote titles, sorted that way, not a random subset of the full draw.
+Fixed by adding `arrange(fetch_order)` immediately after the column is
+assigned in `draw_sample()`, so physical row order matches the recorded
+value for every strategy, uniformly, going forward. This doesn't
+retroactively fix `bakeoff_sample_titles.csv` (already fetched, in
+descending-vote order, permanently) but does mean any cohort drawn from
+here on is genuinely safe to interrupt.
 
 ## Wave 2: votes-weighted random sample
 
@@ -960,3 +999,353 @@ read the console output after running script 01.
    several claims were dropped for lack of verification rather than
    confirmed false (see above). Worth revisiting/expanding as more cases
    surface, rather than treating the current list as complete.
+6. **RESOLVED, in progress**: the browser-attach fetch mechanism is
+   validated (see "Resolved: the mechanism works, but not quite the way
+   first planned" below) and `02_scrape_histograms.R` now defaults to it.
+   The old cache (every histogram fetched before this point) has been
+   deleted -- it reflected Turkey's country filter, not global sentiment.
+   The full re-fetch itself (thousands of titles, each taking several
+   seconds over a real browser) hasn't been run yet -- that's the actual
+   next step, needs Chrome running with the debug flag + non-default
+   profile (see that section for the exact command).
+7. Once the full re-fetch completes, re-run `rehydrate_db()` before
+   trusting any analysis -- the warehouse still holds the old, deleted
+   Turkey-only rows until that happens.
+8. `fetch_histogram_browser()`'s "no_data" classification is an unvalidated
+   heuristic (string-match, not an exact JSON path) -- worth spot-checking
+   the first several real "no_data" results against their saved debug HTML
+   once the re-fetch is under way, the same way the GraphQL engine's
+   no_data shape was verified before being trusted.
+
+## The global histogram was never what we were fetching: the Apollo persisted-query-hash saga
+
+Mark noticed something odd by eye: sorting the fetched-so-far cache by
+`hist_total / numVotes`, Turkish-language titles were capturing 70-90% of
+their real vote count under this project's histogram fetch, while
+international hits (Shawshank included) captured only single digits. His
+question -- "is it possible that all the fetching we've done so far was
+Turkish votes?" -- turned out to be exactly right, though it took a few
+wrong turns to actually prove.
+
+**First wrong turn (mine): locale/header parameters.** Tested whether the
+GraphQL request's `locale` variable or `X-Imdb-User-Country`/
+`X-Imdb-User-Language` headers controlled scope
+(`R/diagnose_locale_filter.R`). Result: five variants (en-US, en-US with no
+headers, en-GB, en, en with no headers) all returned byte-identical JSON
+and identical totals for Shawshank (151,833-151,838 votes, the small
+difference just natural growth between fetches). **Locale and headers have
+zero effect on scope -- ruled out directly, not assumed.**
+
+**Second wrong turn (also mine): GeoIP.** Reasoning that if it's not a
+client-sent parameter, it must be server-side IP geolocation. Mark
+disproved this immediately and correctly: `ipinfo.io` confirmed his actual
+location as Florence, Tuscany, Italy at the time
+(`$country [1] "IT"`), not Turkey. Retracted.
+
+**The actual mechanism, found by Mark watching the real UI**: IMDb's
+ratings-breakdown widget has country-filter buttons (USA, UK, etc.).
+Clicking each one fires a GraphQL request with the exact same
+`operationName` (`TitleFilteredHistogramData`) and the exact same
+`variables` (`{"locale":"en-US","tconst":...}`) -- but a **different
+persisted-query `sha256Hash`** per filter. Apollo persisted queries are
+keyed by the literal query text the client would send; IMDb has evidently
+registered one query per named filter rather than one parameterised query.
+The filter isn't a parameter at all -- it's baked into which hash you use.
+
+`R/diagnose_persisted_query_hash.R` compared the hash this project has used
+since day one (`c71d5638...`) against newly-captured USA (`c39905b6...`)
+and UK (`c500787d...`) hashes, all against Shawshank (real `numVotes` ~3.21M):
+
+| label | hash | total_votes |
+|---|---|---|
+| original (in use) | c71d5638... | 151,838 |
+| USA filter | c39905b6... | 679,073 |
+| UK filter | c500787d... | 267,131 |
+
+**Confirmed beyond reasonable doubt** once Mark uploaded a View Source
+capture of the actual ratings page HTML: the genuine global histogram
+*is* server-rendered directly into the page's `__NEXT_DATA__` payload (no
+separate GraphQL call needed for it at all -- Mark's own prior, based on
+watching the graph "drop in" a couple of seconds after page load, was
+right that it doesn't fire a distinct client-visible request). That
+payload also carries a `ratingsSummaryByCountry` breakdown for the top 5
+countries:
+
+```
+"histogramValues":[...] sums to 3,214,727 (matches real numVotes almost exactly)
+"ratingsSummaryByCountry":[
+  {"country":"US","voteCount":679125},{"country":"GB","voteCount":267139},
+  {"country":"IN","voteCount":161756},{"country":"TR","voteCount":151847},
+  {"country":"DE","voteCount":96123}]
+```
+
+US = 679,125 vs the USA hash's 679,073. UK = 267,139 vs 267,131. **Turkey =
+151,847 vs this project's own "original (in use)" hash's 151,838** -- three
+independent confirmations, each within single-digit votes (natural growth
+between fetches). The hash `02_scrape_histograms.R` has used since the
+project's very first commit is Turkey's country filter. Every "ok"
+histogram currently cached reflects Turkish voters specifically, not a
+global or representative sample.
+
+**Where things stand on actually fetching the real thing.** The global
+histogram lives in page HTML, and `www.imdb.com` is WAF-gated (this is the
+same AWS WAF Bot Control block that caused this project's original pivot
+to GraphQL, months ago) -- confirmed still fully in effect twice more this
+session:
+
+- `R/diagnose_ratings_page_html.R`: reusing the GraphQL-earned cookie
+  against `www.imdb.com/title/.../ratings/` returned HTTP 202 and a
+  genuine WAF JS-challenge page (`challenge.js` from `token.awswaf.com`,
+  `AwsWafIntegration.getToken()`, no real content) -- despite
+  `window.awsWafCookieDomainList = ['imdb.com']` suggesting the cookie
+  ought to be domain-wide.
+- `R/diagnose_www_cookie.R`: even a cookie captured from a fresh, real
+  browser load of *that exact page* (not the GraphQL one) got the same
+  202 challenge page back. Plain cookie-reuse is now ruled out entirely --
+  the WAF token is bound to something a plain `httr2` client can't
+  reproduce (TLS/HTTP fingerprint is the standing, unproven leading
+  candidate).
+
+Next and current plan: `R/diagnose_chromote_attach.R` attaches `chromote`
+to Mark's own already-running, already-authenticated Chrome via
+`--remote-debugging-port` (a real, visible browser window Mark drives
+day-to-day, not a fresh headless instance -- a fresh headless chromote
+launch was tried right at the project's start and hit an escalating block,
+almost certainly headless-fingerprinting, a different failure mode from
+this). Not yet run -- needs Mark to relaunch Chrome with the debug flag
+first thing in the morning.
+
+## Resolved: the mechanism works, but not quite the way first planned (Chrome 136)
+
+The first attempt to relaunch Chrome with `--remote-debugging-port=9222`
+against Mark's normal profile silently failed -- no error, the port just
+never opened, confirmed both by the R connection attempt and by visiting
+`http://localhost:9222/json/version` directly in the browser. Fully
+quitting every `chrome.exe` process first (in case a background instance
+was silently absorbing the relaunch) made no difference either.
+
+The actual cause, confirmed from Chrome's own developer blog rather than
+guessed: a real, deliberate security change, not a bug or misconfiguration.
+
+> "from Chrome 136 we're making changes to the behavior of
+> `--remote-debugging-port` and `--remote-debugging-pipe`. These switches
+> will no longer be respected if attempting to debug the default Chrome
+> data directory. These switches must now be accompanied by the
+> `--user-data-dir` switch to point to a non-standard directory."
+> -- [Chrome for Developers blog, March 2025](https://developer.chrome.com/blog/remote-debugging-port)
+
+Chrome added this specifically to stop attackers using remote debugging to
+steal cookies from an already-logged-in profile -- precisely the mechanism
+this project was hoping to (legitimately) reuse. Good security move; it
+just meant the plan needed adjusting rather than working as originally
+written.
+
+**Fix**: point Chrome at a throwaway, non-default profile alongside the
+debug flag, rather than the real one:
+
+```
+Start-Process "C:\Program Files\Google\Chrome\Application\chrome.exe" `
+  -ArgumentList "--remote-debugging-port=9222", "--user-data-dir=C:\temp\imdb_chrome_debug"
+```
+
+This trades away session/cookie reuse (the fresh profile starts blank) for
+something that still works for this specific job: the ratings page needs
+no login, only a genuine browser solving WAF's JS challenge on its own --
+which a real, visible (non-headless) window does regardless of which
+profile it's pointed at, unlike the headless chromote instance that got
+blocked at the very start of this project.
+
+**Validated, not just assumed working**: `diagnose_chromote_attach()`
+against Shawshank (tt0111161) returned the full 10-row histogram after
+~2s (the WAF challenge resolving itself, same as a human page load):
+
+```
+rating vote_count
+     1      43529
+     2       5657
+     ...
+    10    1765441
+Total votes in histogram: 3214944
+```
+
+Compared against the View Source capture from earlier the same day
+(3,214,727 total): a 217-vote difference, concentrated in the highest
+(largest) bins in roughly the proportion you'd expect from a few hours'
+worth of organic new votes on a title this size (bin 10 alone accounts for
+122 of the 217) -- not a parsing artefact or a different scope, just the
+title picking up new votes between the two captures.
+
+**Decision: nuke and re-fetch, not patch.** Every previously cached
+histogram (3,781 `.rds` files, covering every title across every cohort)
+reflected Turkey's country filter, not global sentiment -- there is no
+correction that turns a Turkey-only count into a global one after the
+fact. All 3,781 cache files deleted, along with the orphaned, unused
+`data/processed/histograms_raw.csv` (a stale manual export of the old
+data, not written or read by any current script). Left untouched: every
+`*sample_titles*.csv` in `data/processed/` -- *which* titles are in scope
+doesn't change, only their histogram data needs re-fetching. The DuckDB
+warehouse (`data/imdb_polarisation.duckdb`) still holds the old Turkey-only
+rows until `rehydrate_db()` is run again post-refetch -- don't analyse
+from it in the meantime without re-running that first.
+
+**`02_scrape_histograms.R`'s engine, replaced.** `fetch_histogram_browser()`
+is now the default (via `fetch_histogram_cached(..., engine = "browser")`),
+reusing one persistent `chromote` session across the whole batch rather
+than reconnecting per title. The old GraphQL function is kept, not
+deleted -- renamed to `fetch_histogram_graphql_turkey_only()` and still
+directly callable, both as the historical record of how this went wrong
+and because a Turkey-vs-global comparison for the exact titles that
+motivated this investigation is now a real, easy analysis to run, not
+just a footnote. `min_delay`/`max_delay` defaults dropped from 3-6s to
+1-2s: a full page load already can't go faster than a human browsing
+session, so the earlier conservative pacing (reasoned through for a
+cheap, instant API call with no natural latency of its own) was solving a
+problem the browser-based approach doesn't have.
+
+One classification in the new engine is explicitly flagged as less
+proven than the rest: `fetch_histogram_browser()`'s "no_data" check is a
+string-match heuristic (`"aggregateRatingsBreakdown":{"histogram":{}` found
+literally in the page source) rather than the GraphQL engine's exact
+JSON-tree path, since `__NEXT_DATA__`'s full key path was never fully
+mapped out. Reasonable bet (Next.js's serialisation is machine-generated
+and consistent, not hand-formatted) but genuinely untested against a real
+low-vote title yet -- worth spot-checking the first several "no_data"
+results by eye (saved to `data/raw/debug_graphql/browser_fetch/`) before
+trusting it at the scale of the full re-fetch, the same discipline this
+project applied to the GraphQL engine's own no_data shape before trusting
+that one.
+
+**Architecture question Mark asked directly: is SQLite better than
+one-`.rds`-file-per-title for the operational cache, now that everything's
+being rebuilt anyway?** Direct answer: no, keeping one file per attempt is
+still the better call here, for the same reasons this split was built
+deliberately earlier in the project (see "Operational-file-layer vs
+DuckDB-warehouse" above) -- individually resumable, diffable, deletable,
+inspectable without SQL, and matching the explicit two-layer design
+(durable plain-file operational store, disposable queryable warehouse
+rebuilt from it) that this project already committed to and documented.
+Collapsing that into a single SQLite file would blur exactly the
+separation that was worth building. A few thousand small files is well
+within what NTFS handles comfortably; this isn't a scale where a real
+database earns its complexity.
+
+What the new, much slower engine *does* warrant, and what got added
+instead: a lightweight, append-only `data/raw/fetch_progress_log.csv`
+(tconst/status/detail/fetched_at, one line per attempt) purely for
+glancing at progress during a run that can now genuinely take hours --
+never read by anything else in the pipeline, the per-title `.rds` files
+remain the actual source of truth.
+
+## Known-brigaded list: a new "vote_disparity" tier, and a real ambiguous-match bug
+
+Mark supplied a Reddit-compiled table (r/movies) comparing each title's
+overall IMDb average against the average from IMDb's own "Top 1000
+voters" -- a different, complementary kind of evidence from the verified
+entries above (a documented single incident) and the contested entries
+(a specific, small, sourced effect): a *statistical* gap consistent with
+country/demographic-concentrated voting rather than a globally-balanced
+audience, not individually fact-checked title-by-title. Added as
+`confidence = "vote_disparity"` in `known_brigaded_titles.csv` --
+`resolve_known_brigaded()`'s default `min_confidence = "verified"` means
+these are **not** auto-excluded from `candidates` any more than the
+`contested` entries are; they're there to review and fetch via
+`01c_sample_curated.R`, not silently folded in.
+
+Per Mark's explicit steer ("I'm not particularly interested in getting
+drawn into intense Hindu/Muslim or Turkish conflicts, but it gives a clear
+list of brigaded titles"), only added the biggest, least politically
+loaded titles from that list (Anand, Vikram Vedha, Drishyam, Rang De
+Basanti, Swades, Gangs of Wasseypur, Chak De! India, Hera Pheri, Andaz
+Apna Apna, Munna Bhai M.B.B.S., Dil Chahta Hai, Kal Ho Naa Ho, Darr) --
+deliberately left out the Turkish nationalist entries and the titles tied
+to specific religious/political flashpoints (Vishwaroopam's Tamil Nadu
+ban, Mersal's tax-policy row, Waar, Krym) even though some are "big" by
+vote count, since the list's own framing leans into exactly those
+tensions and Mark asked not to wade into it.
+
+**Real bug found and fixed while resolving these**: `resolve_one()`'s
+movie-matching (title + year) genuinely collides sometimes. Checked
+directly against `title.basics`: "The Little Mermaid" (2023) matches
+*two* movies -- the real Halle Bailey Disney release (tt5971474, ~180k
+votes) **and** an unrelated 98-minute film sharing the identical
+`primaryTitle` and `startYear` (tt27834173, 248 votes). Before this fix,
+an ambiguous match excluded (or included) *all* matches with only a
+warning -- silently sweeping an irrelevant 248-vote lookalike into the
+curated cohort alongside the real title. Fixed in
+`01_build_universe.R`: on an ambiguous movie match, join against `ratings`
+and take the highest-`numVotes` match (a real brigading controversy
+necessarily has real audience volume behind it), while still warning
+loudly with both candidates' vote counts so it's checkable by eye, not
+silently resolved. `little_mermaid_2023`'s `known_tconst` is now also
+pinned directly to `tt5971474`, bypassing the ambiguity entirely, matching
+the file's existing convention for known-collision-prone entries.
+
+## Movies, shows, and episodes: a third entity kind, and the bug that surfaced it
+
+Before running the full re-fetch under the new browser engine, Mark asked
+a pointed question: TV has both shows and episodes, and sometimes it's the
+SHOW that gets brigaded (She-Hulk), not any particular episode -- how is
+that currently handled? Worth answering with real evidence before
+committing to a multi-hour fetch, not assumed.
+
+**What was actually found, checked directly against the bulk data**:
+
+- `candidates` (the pool every statistical cohort draws from) has only
+  ever included `titleType %in% c("movie", "tvEpisode")` -- a show's own
+  aggregate tconst was never a candidate for anything, structurally.
+- `resolve_known_brigaded()`'s `tvSeries` branch used the show's tconst
+  only to look up its episodes via `title.episode`, then returned the
+  EPISODES' tconsts -- never the show's own tconst. True even for
+  correctly-matched entries (Rings of Power, The Acolyte).
+- **She-Hulk specifically hit a second, compounding bug**: IMDb's own bulk
+  data classifies "She-Hulk: Attorney at Law" (2022) as
+  `titleType == "tvMiniSeries"`, not `"tvSeries"` --
+  `grep -P "\tShe-Hulk: Attorney at Law\t" title.basics.tsv` confirms
+  `tt10857160  tvMiniSeries  ...`. The reference CSV's `title_type` column
+  said `tvSeries`, so the resolver's `filter(titleType == "tvSeries", ...)`
+  matched **zero rows** -- this entry resolved to nothing at all, not the
+  show, not one single episode, with only an easy-to-miss `warning()`.
+- The real numbers, direct from `title.ratings.tsv`: the show's own tconst
+  `tt10857160` carries **210,694 votes at 5.2/10** -- 8-13x the volume of
+  any single episode (episode 1 "A Normal Amount of Rage": 6.5/10 on
+  26,080 votes; the finale: 5.5/10 on 16,246). The documented 44.1%/44.4%
+  bimodal contamination is a property of that 210,694-vote number, not of
+  any episode -- exactly the number this pipeline was never fetching.
+
+**Fix -- reframed around three parallel entity kinds, not two**, per
+Mark's own framing after seeing the bug: "we should think of there being 3
+types of entity to score: movies, shows, and episodes in shows. This
+handles all the famous cases -- Snow White (movie), She-Hulk (show),
+Ozymandias (episode)." Concretely, in `01_build_universe.R`:
+
+- `show_title_types <- c("tvSeries", "tvMiniSeries")` and
+  `classify_entity_kind()` are now the ONE shared definition of "is this a
+  show" -- used by `candidates`, the known-brigaded resolver, and
+  `01a_sample_core.R`'s new `show_topup` cohort, rather than each site
+  independently deciding (which is exactly how the tvSeries-vs-tvMiniSeries
+  mismatch happened unnoticed).
+- `candidates` now includes `show_title_types` alongside movie/tvEpisode,
+  tagged with `entity_kind` -- a show's own rating is now a first-class
+  candidate for `representative` (01b), not excluded by construction.
+- `resolve_one()`'s show branch now matches `titleType %in%
+  show_title_types` (fixes the tvMiniSeries mismatch for any future entry,
+  regardless of which of the two raw IMDb types a given show happens to
+  use) and resolves to **the show's own tconst AND every episode**, not
+  episodes only.
+- `known_brigaded_titles.csv`'s `title_type` column now uses `"show"`
+  (not IMDb's raw `titleType`) for she_hulk_2022/rings_of_power_2022/
+  acolyte_2024 -- a curator listing a new show in future never needs to
+  know in advance whether IMDb calls it tvSeries or tvMiniSeries.
+- `01a_sample_core.R` gained a third draw, `show_topup` (target 100,
+  same stratified-by-era strategy as `tv_topup`), alongside `core` and
+  `tv_topup` -- so an as-yet-unflagged show's own rating can be drawn into
+  the notable-per-era sample on its own terms too, not just via the
+  curated list.
+
+**Verified against real data (no R interpreter available, so replicated
+the fixed matching logic directly against the bulk TSVs)**: with
+`titleType %in% c("tvSeries", "tvMiniSeries")`, all three show entries now
+match exactly one row each -- She-Hulk (tt10857160, tvMiniSeries, 9
+episodes), Rings of Power (tt7631058, tvSeries, 25 episodes), The Acolyte
+(tt12262202, tvSeries, 8 episodes). `she_hulk_2022` now resolves to 10
+tconsts total (the show + its 9 episodes), up from 0.
