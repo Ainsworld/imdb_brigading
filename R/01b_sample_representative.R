@@ -32,7 +32,7 @@ library(tidyverse)
 
 # ---- config -----------------------------------------------------------
 
-target_n <- 3000  # how many NEW titles to draw THIS run (not a running
+target_n <- 1000  # how many NEW titles to draw THIS run (not a running
                    # total -- draw_sample() already excludes everything
                    # drawn by every previous run of this script, so raising
                    # this number adds that many more on top of what's

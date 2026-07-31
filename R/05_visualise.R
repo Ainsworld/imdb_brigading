@@ -33,7 +33,7 @@ load_bakeoff_data <- function(fits_path = "data/processed/model_fits_full.rds") 
 # ---- per-title plot ---------------------------------------------------------
 
 model_colours <- c(
-  M0 = "#4C72B0", M1 = "#DD8452", M2 = "#55A868", M3 = "#C44E52"
+  M0 = "#4C72B0", M1 = "#DD8452", M2 = "#55A868", M3 = "#C44E52", MN = "#8172B2"
 )
 
 #' Observed vote histogram for one title, with M0-M3 fits overlaid.
@@ -44,7 +44,7 @@ model_colours <- c(
 #' @param titles    output of load_bakeoff_data()$titles (for the plot title)
 #' @param models    which of M0:M3 to draw (default all four)
 plot_title_fit <- function(tconst, fits, histograms, titles = NULL,
-                            models = c("M0", "M1", "M2", "M3")) {
+                            models = c("M0", "M1", "M2", "M3", "MN")) {
 
   obs <- histograms |>
     filter(tconst == .env$tconst) |>
@@ -77,6 +77,16 @@ plot_title_fit <- function(tconst, fits, histograms, titles = NULL,
            label = paste0(model, ": AIC=", round(aic, 1),
                            if_else(rank == 1, " (best)", "")))
 
+  ## Second subtitle line, in plain-language metric form (see
+  ## 07_polarisation_metrics.R for the derivation) -- NA-safe, so this still
+  ## works for titles/subsets where M2 wasn't fit or isn't in `models`.
+  polarisation_line <- polarisation_summary_line(tconst, fits)
+  subtitle_text <- paste0(
+    tconst, " -- ", scales::comma(n_votes), " votes  |  ",
+    paste(aic_labels$label, collapse = "   "),
+    if (!is.na(polarisation_line)) paste0("\n", polarisation_line) else ""
+  )
+
   ggplot() +
     geom_col(data = obs, aes(x = rating, y = observed_prop),
              fill = "grey82", width = 0.7) +
@@ -88,8 +98,7 @@ plot_title_fit <- function(tconst, fits, histograms, titles = NULL,
     scale_x_continuous(breaks = 1:10) +
     labs(
       title = plot_title,
-      subtitle = paste0(tconst, " -- ", scales::comma(n_votes), " votes  |  ",
-                         paste(aic_labels$label, collapse = "   ")),
+      subtitle = subtitle_text,
       x = "Rating", y = "Proportion of votes"
     ) +
     theme_minimal(base_size = 12) +
@@ -110,7 +119,43 @@ title_param_table <- function(tconst, fits) {
     select(model, loglik, aic, bic, converged, params_str)
 }
 
+#' One-line, plain-language summary of a title's M2 fit, using the four
+#' communicable metrics from 07_polarisation_metrics.R (core_mean,
+#' polarised_mean, polarisation, core_dispersion) rather than raw a/b/pi1/
+#' pi10 -- meant to sit in plot_title_fit()'s subtitle or a Shiny sidebar,
+#' where "a=12.4, b=3.1, pi1=0.02, pi10=0.04" tells a viewer nothing.
+#'
+#' Returns NA_character_ (not an error) if there's no M2 fit for this
+#' tconst, so callers can splice it into a subtitle without an extra guard.
+polarisation_summary_line <- function(tconst, fits, floor = 0.01) {
+  m2 <- fits |> filter(tconst == .env$tconst, model == "M2")
+  if (nrow(m2) == 0) return(NA_character_)
+
+  a <- m2$params[[1]]$a; b <- m2$params[[1]]$b
+  pi1 <- m2$params[[1]]$pi1; pi10 <- m2$params[[1]]$pi10
+
+  core_mean       <- 1 + 9 * a / (a + b)
+  polarisation    <- pi1 + pi10
+  core_dispersion <- 1 / (a + b + 1)
+  polarised_mean  <- if (polarisation > floor) (pi1 * 1 + pi10 * 10) / polarisation else NA_real_
+
+  polarised_bit <- if (is.na(polarised_mean)) {
+    "polarised mean: n/a (too little extra 1s/10s to average)"
+  } else {
+    paste0("polarised mean ", round(polarised_mean, 2),
+           " (divergence ", sprintf("%+.2f", polarised_mean - core_mean), ")")
+  }
+
+  paste0(
+    "Core mean ", round(core_mean, 2),
+    "  |  ", polarised_bit,
+    "  |  polarisation ", scales::percent(polarisation, accuracy = 0.1),
+    "  |  core dispersion (rho) ", round(core_dispersion, 3)
+  )
+}
+
 # ---- example usage (not run on source) --------------------------------------
 # d <- load_bakeoff_data()
 # plot_title_fit("tt0111161", d$fits, d$histograms, d$titles)
 # title_param_table("tt0111161", d$fits)
+# polarisation_summary_line("tt0111161", d$fits)

@@ -38,6 +38,40 @@
 ##         solo-title framework to a genuine outlier signal -- though the
 ##         honest version of that comparison only becomes identifiable once
 ##         these are pooled across the full sample (later stage, not here).
+##
+## RESULT OF THE BAKE-OFF (500 titles, see DECISIONS.md): M2 wins 76.2%
+## (AIC) / 80.4% (BIC), M3's extra mu-linkage mostly doesn't earn its
+## complexity (6.2% -> 2.0%, AIC to BIC -- exactly what BIC's harsher
+## per-parameter penalty should do to a refinement that's mostly chasing
+## noise). Mark's own read after watching 5,000 titles fetch and playing
+## with a manual 2/3-component blend on Twilight etc.: don't try to
+## disentangle "divided audience" from "brigading" per title -- both this
+## project's own identifiability analysis and a separate deep-dive
+## conversation independently concluded the same thing (no per-vote timing
+## data to anchor it, and the two processes are literally nested in the
+## limit as a Beta-Binomial's concentration -> 0). Pivot: treat M2's
+## inflation as ONE thing, and re-express its 4 parameters as something a
+## non-statistician can read -- see R/07_polarisation_metrics.R for
+## core_mean / polarised_mean / polarisation / core_dispersion, and the two
+## scatterplots built from them.
+##
+##   MN -- NOT part of the M0-M3 inflation family at all: an
+##         interval-censored (quantised) Normal on {1,...,10}, boundary
+##         cells absorbing the ENTIRE outer tail. Included because
+##         Beta-Binomial can only ever be as-wide-or-wider than a plain
+##         Binomial (its own alpha+beta -> infinity limit) -- it structurally
+##         cannot express a genuinely TIGHT consensus narrower than that.
+##         A quantised Normal can. This also means MN can produce boundary
+##         mass that looks superficially like M2's "extra votes" purely as
+##         a ceiling/floor-censoring artefact of a wide-ish latent Normal
+##         hitting a hard edge -- NOT a separate contamination process at
+##         all. Comparing MN against M2 per title is a genuine, sharp check:
+##         for any title where MN fits as well or better, "polarisation"
+##         may just be censoring, not extra votes -- see 07's flagging of
+##         this. MN is directly AIC/BIC-comparable to the rest (same
+##         multinomial-over-10-cells likelihood) but is NOT nested in the
+##         M0/M2/M3 chain (different parametric family), so it's excluded
+##         from the LRT section of 04_compare_models.R.
 
 library(tidyverse)
 library(extraDistr)  # dbbinom()
@@ -59,6 +93,25 @@ cub_pmf <- function(pi, xi) {
   r <- 1:m
   feeling <- choose(size, r - 1) * (1 - xi)^(r - 1) * xi^(size - (r - 1))
   pi * feeling + (1 - pi) * (1 / m)
+}
+
+## Interval-censored ("quantised") Normal over ratings 1..10: an ordinary
+## Normal(mu, sigma) latent trait, cut at the half-integers (1.5, 2.5, ...,
+## 8.5) for the 8 interior categories, with the two BOUNDARY categories
+## (1 and 10) absorbing the entire outer tail rather than being cut off at
+## 0.5/10.5 -- this is the standard "ordered probit" discretisation, and
+## the "absorb the outer tail" choice is exactly the ceiling/floor-effect
+## decision flagged in the header comment: it's what lets a merely wide
+## (not bimodal) latent Normal produce real extra mass at 1 and 10, with
+## no separate contamination term at all. Verified by hand (not just
+## assumed) that this sums to 1 across a range of mu/sigma, including
+## degenerate-looking cases (sigma so small the whole mass lands in one
+## cell; sigma so large that only the two boundary cells get anything).
+gaussian_pmf <- function(mu, sigma) {
+  cuts  <- seq(1.5, 9.5, by = 1)  # 9 interior cut points -- 10 categories need 9 boundaries
+  upper <- pnorm(c(cuts, Inf), mu, sigma)
+  lower <- pnorm(c(-Inf, cuts), mu, sigma)
+  upper - lower
 }
 
 softmax3 <- function(z1, z10) {
@@ -91,7 +144,8 @@ fitted_probs <- function(model, params) {
       c(params$pi1 + (1 - params$pi1 - params$pi10) * f[1],
         (1 - params$pi1 - params$pi10) * f[2:9],
         params$pi10 + (1 - params$pi1 - params$pi10) * f[10])
-    }
+    },
+    MN = gaussian_pmf(params$mu, params$sigma)
   )
 }
 
@@ -193,11 +247,34 @@ fit_M3 <- function(counts) {
   )
 }
 
+#' Interval-censored Normal -- see gaussian_pmf() and the header comment for
+#' what this is and why it's here (NOT another inflation-family model; a
+#' genuinely different generative story that can also produce boundary
+#' mass, purely from a wide-ish latent trait hitting a hard ceiling/floor).
+#' NOTE: `mu` here is the Normal's location on the NATIVE 1-10 rating
+#' scale directly (e.g. 7.2), unlike M3's `mu`, which is the Beta-Binomial
+#' mean as a 0-1 fraction -- same name, deliberately different meaning,
+#' never compared to each other directly since each row's `params` list
+#' only ever holds its own model's fields.
+fit_MN <- function(counts) {
+  nll <- function(par) {
+    mu <- par[1]
+    sigma <- exp(par[2])
+    neg_loglik_multinom(counts, gaussian_pmf(mu, sigma))
+  }
+  fit <- fit_with_restarts(nll, inits = c(5.5, log(2)))
+  tibble(
+    model = "MN", k = 2L,
+    loglik = -fit$value, converged = fit$convergence == 0,
+    params = list(list(mu = fit$par[1], sigma = exp(fit$par[2])))
+  )
+}
+
 # ---- per-title driver --------------------------------------------------------
 
 fit_all_models <- function(counts, tconst, n_votes) {
   fits <- bind_rows(
-    fit_M0(counts), fit_M1(counts), fit_M2(counts), fit_M3(counts)
+    fit_M0(counts), fit_M1(counts), fit_M2(counts), fit_M3(counts), fit_MN(counts)
   )
   fits |>
     mutate(

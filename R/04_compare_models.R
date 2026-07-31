@@ -6,12 +6,24 @@
 ##   1. Win-rate table (AIC and BIC separately, since BIC penalises M3's
 ##      extra parameters harder -- with ~500 titles this comparison itself
 ##      is informative about whether the added complexity is earning its
-##      keep in general or only on a few high-vote titles).
-##   2. Nested likelihood-ratio tests, because the model family is actually
-##      nested: M0 (subset of M2 with pi1=pi10=0) subset of M2 (subset of M3
-##      with c1_1=c1_10=0) subset of M3. LRT tells you, per title, whether
-##      the extra flexibility is buying a statistically real improvement in
-##      fit rather than just chasing noise in a 10-cell multinomial.
+##      keep in general or only on a few high-vote titles). Also includes
+##      MN (see 03_fit_models.R) -- a genuinely different, non-nested
+##      family (an interval-censored Normal, capable of distributions
+##      TIGHTER than a Binomial, which Beta-Binomial structurally cannot
+##      express). MN winning a title doesn't mean "M2's inflation idea is
+##      wrong" so much as "for this title, a ceiling/floor-censored latent
+##      trait explains the boundary mass at least as well as an explicit
+##      extra-votes term does" -- see the MN-vs-M2 count below.
+##   2. Nested likelihood-ratio tests, because the M0/M2/M3 family is
+##      actually nested: M0 (subset of M2 with pi1=pi10=0) subset of M2
+##      (subset of M3 with c1_1=c1_10=0) subset of M3. LRT tells you, per
+##      title, whether the extra flexibility is buying a statistically
+##      real improvement in fit rather than just chasing noise in a
+##      10-cell multinomial. MN is deliberately EXCLUDED from this section
+##      -- it's not nested in the M0/M2/M3 chain at all (different
+##      parametric family entirely), so a likelihood-ratio test against it
+##      wouldn't have a valid null distribution. AIC/BIC (section 1) is the
+##      only valid way to compare MN against the others.
 ##   3. Fitted-vs-actual histogram overlays for a stratified subsample --
 ##      the graphical/posterior-predictive check that should override (1)
 ##      and (2) if a model wins on paper but visibly misses the shape.
@@ -42,6 +54,27 @@ win_table_bic <- best_by(fits, "bic")
 
 message("Best model by AIC:"); print(win_table_aic)
 message("Best model by BIC:"); print(win_table_bic)
+
+## MN vs M2, specifically: same k (2 vs 4 -- MN is actually cheaper), so
+## this isn't about complexity penalties, it's about whether a completely
+## different generative story (wide latent trait + hard ceiling/floor)
+## explains the boundary mass at least as well as "smooth consensus + extra
+## votes." A title where MN wins (or is close) is one where "polarisation"
+## as this project defines it (see 07_polarisation_metrics.R) should be
+## read cautiously -- it may just be a wide-but-unimodal opinion running
+## into the 1-10 scale's hard edges, not any kind of separate contamination.
+mn_vs_m2 <- fits |>
+  filter(model %in% c("M2", "MN")) |>
+  select(tconst, model, aic) |>
+  pivot_wider(names_from = model, values_from = aic) |>
+  mutate(mn_beats_m2 = MN < M2)
+
+message(
+  "Titles where MN (censored Normal) beats M2 (Beta-Binomial + inflation) on AIC: ",
+  sum(mn_vs_m2$mn_beats_m2, na.rm = TRUE), " / ", nrow(mn_vs_m2),
+  " -- read polarisation cautiously for these; likely ceiling/floor effect, not extra votes."
+)
+write_csv(mn_vs_m2, "data/processed/mn_vs_m2.csv")
 
 # delta-AIC relative to the best model, per title -- shows not just "who
 # wins" but by how much, and whether a losing model is close or way off
@@ -90,8 +123,13 @@ example_tconsts <- titles |>
 histograms_raw <- db_read_histograms() |>
   complete(tconst, rating = 1:10, fill = list(vote_count = 0))
 
+## M0/M2/MN, not M0/M3 -- M2 is the model the bake-off actually favours and
+## the one 07_polarisation_metrics.R's communicable summary is built from
+## (see 03_fit_models.R's header on the M3 pivot); MN is the competing
+## ceiling-effect story, worth seeing on the same axes as M2 rather than
+## just as an AIC number.
 plot_data <- fits |>
-  filter(tconst %in% example_tconsts, model %in% c("M0", "M3")) |>
+  filter(tconst %in% example_tconsts, model %in% c("M0", "M2", "MN")) |>
   rowwise() |>
   mutate(fitted = list(fitted_probs(model, params))) |>
   ungroup() |>
@@ -114,7 +152,7 @@ overlay_plot <- ggplot(plot_data, aes(x = rating)) +
   facet_wrap(~ paste0(primaryTitle, " (", startYear, ")"), scales = "free_y") +
   scale_x_continuous(breaks = 1:10) +
   labs(
-    title = "Observed vote histograms vs. M0 (smooth-only) and M3 (self-referential inflation)",
+    title = "Observed vote histograms vs. M0 (smooth-only), M2 (+ extra votes), MN (censored Normal)",
     x = "Rating", y = "Proportion of votes", colour = "Model"
   ) +
   theme_minimal()

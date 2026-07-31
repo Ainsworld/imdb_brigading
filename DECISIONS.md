@@ -1349,3 +1349,129 @@ match exactly one row each -- She-Hulk (tt10857160, tvMiniSeries, 9
 episodes), Rings of Power (tt7631058, tvSeries, 25 episodes), The Acolyte
 (tt12262202, tvSeries, 8 episodes). `she_hulk_2022` now resolves to 10
 tconsts total (the show + its 9 episodes), up from 0.
+
+## The pivot away from disentangling "divided" from "brigaded" -- and toward
+## four plain-language metrics (07_polarisation_metrics.R)
+
+After ~5,000 titles fetched through the real browser engine, Mark spent
+time watching histograms come in and separately built a small manual
+2-/3-component Beta-Binomial blend tool to poke at Twilight and a few
+others by hand. His conclusion, stated directly rather than as a tentative
+hunch: **"you can't really disentangle brigading from the other things,
+so the best thing to do is boil it down to something simple and look at
+it."**
+
+This isn't a retreat from rigour -- it's the same conclusion the project's
+own identifiability analysis already reached (see "Origin and the pivot
+away from de-brigading" above: a Beta-Binomial's concentration parameter
+has a continuous limit into a two-point spike as its degrees of freedom
+shrink to zero, so an unconstrained "divided audience" component and a
+"brigading" component are nested in the same family, not distinguishable
+from a single cumulative snapshot histogram). It's also the same
+conclusion an entirely separate deep-dive conversation reached
+independently, working from Mark's own proposed 3-component model (regular
+audience / divided audience / brigading audience) and a critique of it:
+without per-vote timing data (which this pipeline does not have and has no
+path to getting -- IMDb's histogram is a cumulative snapshot, not an event
+stream), the three-component split sits on an unidentified ridge in the
+likelihood, and reporting point estimates off that ridge would be telling
+a more precise story than the data can actually support.
+
+**Decision: stop trying to label titles "brigaded" vs "genuinely
+divided."** Fit the simpler M2 (Beta-Binomial + extra votes at 1 and 10 --
+already the bake-off's winner: 76.2% of titles by AIC, 80.4% by BIC,
+against M1 and M3), and re-express its four raw parameters (`a`, `b`,
+`pi1`, `pi10`) as four numbers with a plain-language reading. This is
+description, not classification -- exactly the framing the project
+adopted from the *Taskmaster UK* paper (PMC12422456) at the outset.
+
+The four metrics, and why each is defined the way it is:
+
+- **Core mean** (`1 + 9*a/(a+b)`) -- where the smooth Beta-Binomial
+  consensus sits on the native 1-10 scale. The "ordinary audience opinion"
+  anchor, unaffected by the extra 1s/10s term.
+- **Polarised mean** (`(pi1*1 + pi10*10) / (pi1+pi10)`) -- where the EXTRA
+  votes (the ones M2 attributes to something other than the smooth
+  consensus) sit, as their own weighted average of 1 and 10. Deliberately
+  set to `NA`, not a number, when `pi1+pi10 < 1%` of votes -- below that
+  threshold the "average" is a couple of noisy percentage points, and a
+  precise-looking number computed from noise is worse than no number.
+- **Polarisation** (`pi1 + pi10`) -- what share of ALL votes are the extra
+  1s/10s. The simplest of the four, and the one that answers "how much of
+  this title's ratings pattern is the boundary spike at all."
+- **Core dispersion** (`1/(a+b+1)`, the Beta-Binomial's own intraclass
+  correlation, conventionally called rho in the overdispersion
+  literature) -- chosen over reporting `a` and `b` directly because
+  neither is individually interpretable without the other, and because
+  Mark specifically asked for something that "conveys how different it is
+  from an infinite-beta shape." Rho does this by construction: it is
+  bounded 0-1, goes to 0 exactly as `a+b -> infinity` (a Beta-Binomial's
+  own limiting case, where it collapses to a plain Binomial -- "everyone
+  effectively draws from one shared underlying rating"), and goes to 1 as
+  `a+b -> 0` (maximal extra-binomial spread, e.g. two-point mass at the
+  extremes).
+- **Polarised divergence** (`polarised_mean - core_mean`) -- not one of
+  Mark's original four, but the number he asked to actually plot: the sign
+  and size of the gap between where the extra voters sit and where the
+  consensus sits. Near zero means the extra 1s/10s just amplify the
+  existing consensus (a passionate title, not a divided one); a large gap
+  in either direction means the extra votes are saying something the
+  consensus isn't.
+
+**Two views**, per Mark's explicit spec, both in `07_polarisation_metrics.R`:
+
+1. **Core mean vs polarised mean**, y=x reference line, point size = vote
+   count, colour = polarisation. Mark's prior going in: these will "often"
+   be correlated, "indeed often simple" -- consistent with essentially
+   every title having somewhat more 1s/10s than a pure Beta-Binomial
+   predicts, not just the contentious ones. The interesting titles are the
+   ones that land off the line, not the correlation itself.
+2. **Core dispersion vs polarised divergence** ("the deeper dive," in
+   Mark's words) -- does a tight, confident consensus (low core
+   dispersion) get contradicted harder by the extra voters, or is
+   divergence more a property of already-loose-consensus titles? Same
+   size/colour encoding as view 1.
+
+Neither view, nor the metrics table, attempts to say *why* a title
+diverges (Marmite-like film, political flashpoint, or something else) --
+per Mark's own framing, this is deliberately "a map onto which we can put
+these things," not a classifier.
+
+## MN: a competing, non-nested model for the same boundary mass
+
+Mark's second, more exploratory ask in the same message: consider a curve
+*other* than Beta-Binomial that can produce distributions **narrower**
+than a Binomial, since Beta-Binomial structurally cannot (its `a+b ->
+infinity` limit converges exactly to a Binomial -- that's the tightest
+shape it can ever express). He also flagged, unprompted, the real risk
+that mattered: if a Normal-like curve is used, the choice of quantisation
+and ceiling/floor handling would have "quite a consequential impact" on
+the result.
+
+That risk is exactly the point of adding it. `MN` (`03_fit_models.R`) is
+an interval-censored ("quantised") Normal over ratings 1-10: a continuous
+Normal(mu, sigma) cut at 9 interior boundaries (1.5, 2.5, ..., 9.5), with
+the two end cells (1 and 10) absorbing the *entire* outer tail below 1.5
+and above 9.5 respectively -- the standard "ordered probit" discretisation
+used for Likert-type data. Two free parameters (mu, sigma) vs M2's four
+(a, b, pi1, pi10) -- MN is cheaper, not more flexible.
+
+**Why this matters for the metrics above, not just as an academic
+alternative**: a wide-but-perfectly-unimodal latent opinion hitting a hard
+ceiling and floor produces boundary mass that looks, from the histogram
+alone, just like M2's "extra votes at 1 and 10" term -- with no separate
+contamination, brigading, or genuinely divided audience required at all.
+MN is the direct test of that confound: it's deliberately excluded from
+the nested M0/M2/M3 likelihood-ratio tests in `04_compare_models.R`
+(different parametric family, not nested, no valid null distribution for
+an LRT) but is compared on AIC, and `04_compare_models.R` writes
+`data/processed/mn_vs_m2.csv` flagging every title where MN's AIC beats
+M2's. `07_polarisation_metrics.R` and `05_visualise.R`'s
+`polarisation_summary_line()` both surface this flag: for a title where
+MN wins or is close, **read its "polarisation" cautiously** -- it may be a
+wide, unimodal opinion running into the scale's edges, not a distinct
+contaminating process at all. This is a genuine, unresolved ambiguity in
+the data (no per-vote timing to break the tie, same underlying limitation
+as the divided/brigading non-identifiability above), surfaced as a flag
+for the reader to weigh, not resolved by picking one story and reporting
+it as fact.
