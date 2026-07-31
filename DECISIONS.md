@@ -1437,7 +1437,7 @@ diverges (Marmite-like film, political flashpoint, or something else) --
 per Mark's own framing, this is deliberately "a map onto which we can put
 these things," not a classifier.
 
-## MN: a competing, non-nested model for the same boundary mass
+## MN: a Normal-core variant of M2 (corrected from an initial, broken design)
 
 Mark's second, more exploratory ask in the same message: consider a curve
 *other* than Beta-Binomial that can produce distributions **narrower**
@@ -1448,30 +1448,56 @@ that mattered: if a Normal-like curve is used, the choice of quantisation
 and ceiling/floor handling would have "quite a consequential impact" on
 the result.
 
-That risk is exactly the point of adding it. `MN` (`03_fit_models.R`) is
-an interval-censored ("quantised") Normal over ratings 1-10: a continuous
-Normal(mu, sigma) cut at 9 interior boundaries (1.5, 2.5, ..., 9.5), with
-the two end cells (1 and 10) absorbing the *entire* outer tail below 1.5
-and above 9.5 respectively -- the standard "ordered probit" discretisation
-used for Likert-type data. Two free parameters (mu, sigma) vs M2's four
-(a, b, pi1, pi10) -- MN is cheaper, not more flexible.
+**First draft (superseded) and why it was wrong.** The initial `MN` was a
+bare interval-censored ("quantised") Normal over ratings 1-10 -- a
+continuous Normal(mu, sigma) cut at 9 interior boundaries (1.5, 2.5, ...,
+9.5), with the two end cells (1 and 10) absorbing the entire outer tail --
+with NO inflation term of its own (2 free parameters vs M2's four). The
+framing at the time was that this would test a real confound: a
+wide-but-unimodal latent opinion hitting a hard ceiling/floor can produce
+boundary mass that looks like M2's "extra votes," with no separate
+contamination process required. Mark caught the flaw in this directly:
+**"a Normal with nothing to handle 1s and 10s is pointless."** He's right
+-- a model that structurally cannot place mass at the boundary will lose
+to M2 on essentially every title with a real spike, regardless of whether
+the *middle* of the distribution is Normal-shaped or not. That confounds
+two separate questions -- "does this title need an inflation term at all"
+(already answered per-title by the M0->M2 LRT) and "which family fits the
+smooth middle better" -- into one AIC number that couldn't actually tell
+them apart. It wasn't testing the confound it claimed to test.
 
-**Why this matters for the metrics above, not just as an academic
-alternative**: a wide-but-perfectly-unimodal latent opinion hitting a hard
-ceiling and floor produces boundary mass that looks, from the histogram
-alone, just like M2's "extra votes at 1 and 10" term -- with no separate
-contamination, brigading, or genuinely divided audience required at all.
-MN is the direct test of that confound: it's deliberately excluded from
-the nested M0/M2/M3 likelihood-ratio tests in `04_compare_models.R`
-(different parametric family, not nested, no valid null distribution for
-an LRT) but is compared on AIC, and `04_compare_models.R` writes
-`data/processed/mn_vs_m2.csv` flagging every title where MN's AIC beats
-M2's. `07_polarisation_metrics.R` and `05_visualise.R`'s
-`polarisation_summary_line()` both surface this flag: for a title where
-MN wins or is close, **read its "polarisation" cautiously** -- it may be a
-wide, unimodal opinion running into the scale's edges, not a distinct
-contaminating process at all. This is a genuine, unresolved ambiguity in
-the data (no per-vote timing to break the tie, same underlying limitation
-as the divided/brigading non-identifiability above), surfaced as a flag
-for the reader to weigh, not resolved by picking one story and reporting
-it as fact.
+**Corrected design.** `MN` now carries the exact same boundary-inflation
+mechanism as M2 (`softmax3()`-derived `pi1`/`pi10`, added on top of the
+core, structurally identical to M2's own mixing formula) -- it is, in
+effect, "M2 with the Beta-Binomial core swapped for a censored Normal
+core." Same `k = 4` as M2. This makes the comparison genuinely fair and
+isolates one clean question: **given an identical mechanism for the
+boundary spike, is the smooth middle of the histogram better explained by
+a Beta-Binomial or by a censored Normal?** Still excluded from the nested
+M0/M2/M3 likelihood-ratio chain (different core family, not nested with
+Beta-Binomial, no valid LRT null distribution), so AIC/BIC
+(`04_compare_models.R`) remains the only valid comparison, and
+`data/processed/mn_vs_m2.csv` still flags every title where MN's AIC beats
+M2's.
+
+**What the flag now means, and does not mean.** Because both models
+estimate their own extra-votes term, **"MN beats M2" is no longer evidence
+that a title's polarisation is fake or just a ceiling effect** -- that was
+the old, now-superseded reading. It means only that the smooth core shape
+fits better as a censored Normal for that title; the polarisation,
+polarised mean, and core dispersion figures from
+`07_polarisation_metrics.R` stand on their own regardless of which core
+family wins. `05_visualise.R`'s `polarisation_summary_line()` and
+`07_polarisation_metrics.R`'s messaging were both updated to reflect this
+-- the earlier text (in both files) claiming an MN win meant "read
+polarisation cautiously" was itself a residual of the broken first design
+and has been corrected.
+
+The original confound Mark raised -- can a wide, hard-edged latent Normal
+alone produce spurious-looking boundary mass -- doesn't have a clean test
+in the current harness any more, precisely because both competing models
+now include an explicit inflation term. Reintroducing that specific test
+would require a nested pair *within* the Normal family (inflation-free
+Normal vs Normal-plus-inflation, mirroring the M0->M2 LRT) rather than a
+head-to-head AIC comparison against M2 -- noted here as a possible future
+addition, not built, since it wasn't asked for.

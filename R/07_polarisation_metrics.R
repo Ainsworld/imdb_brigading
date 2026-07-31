@@ -67,11 +67,17 @@
 ## "genuinely divided" -- per Mark's own read, that's not resolvable from
 ## marginal vote counts alone, and this script's whole point is to give a
 ## map to look at rather than a classifier. See DECISIONS.md for the full
-## reasoning, and mn_vs_m2.csv (04_compare_models.R) for a separate,
-## important caveat: titles where a censored-Normal explains the boundary
-## mass as well as M2's extra-votes term should be read as "maybe just a
-## wide opinion hitting the scale's edges," not polarisation at all --
-## flagged below, not silently ignored.
+## reasoning.
+##
+## mn_vs_m2.csv (04_compare_models.R) is joined in below as a separate
+## flag, but NOTE its meaning: MN now carries the SAME boundary-inflation
+## term as M2 (a correction -- see 03_fit_models.R's header for why the
+## first, inflation-free draft of MN made this comparison meaningless), so
+## "MN beats M2" is NOT a reason to distrust a title's polarisation
+## figure. It only flags that, for that title, the smooth CORE of the
+## histogram is better modelled as a censored Normal than a
+## Beta-Binomial -- a comment on core_mean's shape family, not on whether
+## the extra votes are real.
 
 library(tidyverse)
 library(ggrepel)
@@ -138,8 +144,9 @@ message(
 if (!all(is.na(metrics$mn_beats_m2))) {
   message(
     sum(metrics$mn_beats_m2, na.rm = TRUE), " of those titles are flagged where a censored-Normal ",
-    "(MN) fits at least as well as M2 -- read their polarisation as 'possibly just a wide opinion ",
-    "hitting the scale's edges' rather than genuine extra votes."
+    "core (MN) fits at least as well as M2's Beta-Binomial core -- this is a comment on core_mean's ",
+    "shape family, not a reason to doubt polarisation/polarised_mean (MN estimates its own extra ",
+    "votes too)."
   )
 }
 

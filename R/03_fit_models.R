@@ -19,7 +19,11 @@
 ##         included because it's the standard alternative in the ordinal-
 ##         data literature, not because we expect it to win here (it has no
 ##         boundary-specific term at all, just a flat uniform "noise" floor
-##         across all 10 categories).
+##         across all 10 categories). NOTE: fit_M1's optimiser initialisation
+##         had a real bug -- caught visually on Shawshank's plot, a perfectly
+##         flat pi=0 fit for a title with >50% of votes at rating 10 -- see
+##         fit_M1's own doc comment for the mechanism and fix. Any win-rate
+##         table computed before that fix understates M1's true win share.
 ##
 ##   M2 -- Beta-Binomial + free inflation at 1 and 10 (pi1, pi10 estimated
 ##         independently per title). This is the original ChatGPT/Gemini
@@ -55,23 +59,46 @@
 ## core_mean / polarised_mean / polarisation / core_dispersion, and the two
 ## scatterplots built from them.
 ##
-##   MN -- NOT part of the M0-M3 inflation family at all: an
-##         interval-censored (quantised) Normal on {1,...,10}, boundary
-##         cells absorbing the ENTIRE outer tail. Included because
-##         Beta-Binomial can only ever be as-wide-or-wider than a plain
-##         Binomial (its own alpha+beta -> infinity limit) -- it structurally
-##         cannot express a genuinely TIGHT consensus narrower than that.
-##         A quantised Normal can. This also means MN can produce boundary
-##         mass that looks superficially like M2's "extra votes" purely as
-##         a ceiling/floor-censoring artefact of a wide-ish latent Normal
-##         hitting a hard edge -- NOT a separate contamination process at
-##         all. Comparing MN against M2 per title is a genuine, sharp check:
-##         for any title where MN fits as well or better, "polarisation"
-##         may just be censoring, not extra votes -- see 07's flagging of
-##         this. MN is directly AIC/BIC-comparable to the rest (same
-##         multinomial-over-10-cells likelihood) but is NOT nested in the
-##         M0/M2/M3 chain (different parametric family), so it's excluded
-##         from the LRT section of 04_compare_models.R.
+##   MN -- a Normal-core variant of M2, NOT a standalone competitor to the
+##         whole inflation idea. Interval-censored (quantised) Normal for
+##         the "core" shape, PLUS the SAME boundary-inflation mechanism as
+##         M2 (softmax3 pi1/pi10, added on top of the core, exactly as in
+##         M2/M3). Same k = 4 as M2.
+##
+##         This is a deliberate correction of the first draft (see
+##         DECISIONS.md for the full note) -- that version was a plain
+##         censored Normal with NO inflation term at all, which made the
+##         AIC comparison against M2 pointless: any title with a real
+##         boundary spike would make M2 win purely because only M2 could
+##         place mass there. That confounds two different questions --
+##         "does this title need an inflation term at all" (already
+##         answered per-title by the M0->M2 LRT in 04_compare_models.R)
+##         and "which family fits the smooth middle better" -- into one
+##         number that couldn't actually distinguish them. A Normal with
+##         nothing to handle 1s and 10s was answering a question nobody
+##         was asking.
+##
+##         With inflation added to both models alike, MN vs M2 on AIC now
+##         isolates ONE clean question: given the SAME mechanism for the
+##         boundary spike, is the smooth middle-of-histogram shape better
+##         explained by a Beta-Binomial or by a censored Normal?
+##         Beta-Binomial's alpha+beta -> infinity limit is exactly a
+##         Binomial -- its tightest possible shape -- so a title with a
+##         genuinely TIGHTER-than-Binomial consensus is exactly where MN
+##         should win.
+##
+##         IMPORTANT: because both models now carry their own boundary
+##         inflation term, "MN beats M2" is no longer evidence that a
+##         title's polarisation is fake or just a ceiling effect (that was
+##         the old, now-superseded framing, back when MN had no inflation
+##         term of its own). It only says the CORE shape is better modelled
+##         as a censored Normal than a Beta-Binomial -- the extra-votes
+##         term is present and estimated in both models alike, so MN
+##         winning says nothing about whether that term is real.
+##
+##         Still excluded from the M0/M2/M3 LRT chain (different core
+##         family, not nested with Beta-Binomial), so AIC/BIC
+##         (04_compare_models.R) remains the only valid comparison.
 
 library(tidyverse)
 library(extraDistr)  # dbbinom()
@@ -145,7 +172,12 @@ fitted_probs <- function(model, params) {
         (1 - params$pi1 - params$pi10) * f[2:9],
         params$pi10 + (1 - params$pi1 - params$pi10) * f[10])
     },
-    MN = gaussian_pmf(params$mu, params$sigma)
+    MN = {
+      f <- gaussian_pmf(params$mu, params$sigma)
+      c(params$pi1 + (1 - params$pi1 - params$pi10) * f[1],
+        (1 - params$pi1 - params$pi10) * f[2:9],
+        params$pi10 + (1 - params$pi1 - params$pi10) * f[10])
+    }
   )
 }
 
@@ -186,12 +218,55 @@ fit_M0 <- function(counts) {
   )
 }
 
+#' CUB has a well-known optimiser pathology for exactly this reason: `pi`
+#' (the feeling component's weight) has a degenerate local optimum at ~0
+#' (pure Uniform) whenever the starting `xi` is badly matched to the data.
+#' Near a badly-matched xi, INCREASING pi looks like it worsens the fit to
+#' a local, first-order optimizer -- because the feeling shape it would be
+#' upweighting doesn't resemble the data yet -- so pi collapses toward 0
+#' instead of xi first moving to the right region and pi then growing.
+#' Caught empirically: The Shawshank Redemption (tt0111161, 3.2M votes,
+#' >50% of votes at rating 10) fit to a perfectly flat pi=0 Uniform(1/10)
+#' line under the old single-symmetric-start-plus-narrow-jitter scheme --
+#' visibly wrong for a distribution this concentrated, confirmed by
+#' cub_pmf(0, xi) reducing to exactly 1/m for every cell regardless of xi.
+#' The old scheme (inits = c(qlogis(0.5), qlogis(0.5)), jittered by only
+#' +-0.5 SD) never explores xi far enough from 0.5 to escape this basin
+#' for ANY meaningfully skewed title -- which is most successful titles,
+#' not just extreme ones -- so this almost certainly wasn't a Shawshank-
+#' specific fluke; re-run the corpus after this fix, since every prior M1
+#' fit may be similarly degenerate and prior win-rate tables under-state
+#' M1's true performance (a broken fit can only make AIC worse, never
+#' better, so fixing it can only raise M1's win share).
+#'
+#' Fix: try several qualitatively different starting points rather than
+#' jittering around one -- most importantly, a DATA-INFORMED xi. CUB's
+#' feeling component is a shifted-Binomial(size = 9, p = 1 - xi) on
+#' ratings 1:10, whose mean is `10 - 9*xi` -- inverting that from the
+#' histogram's own empirical mean starts xi near the region the data
+#' actually needs, rather than at the xi=0.5 (mean 5.5) a symmetric title
+#' alone would suggest. Paired with a few different pi starting levels
+#' (not just 0.5) and the old symmetric start kept as a fallback.
 fit_M1 <- function(counts) {
   nll <- function(par) {
     pi <- plogis(par[1]); xi <- plogis(par[2])
     neg_loglik_multinom(counts, cub_pmf(pi, xi))
   }
-  fit <- fit_with_restarts(nll, inits = c(qlogis(0.5), qlogis(0.5)))
+
+  mean_rating <- sum(counts * seq_len(m)) / sum(counts)
+  xi_hat <- min(max((10 - mean_rating) / 9, eps), 1 - eps)
+
+  init_candidates <- list(
+    c(qlogis(0.9), qlogis(xi_hat)),
+    c(qlogis(0.7), qlogis(xi_hat)),
+    c(qlogis(0.5), qlogis(xi_hat)),
+    c(qlogis(0.5), qlogis(0.5))  # old default, kept as a fallback
+  )
+  candidate_fits <- init_candidates |>
+    map(\(inits) fit_with_restarts(nll, inits = inits)) |>
+    compact()
+  fit <- candidate_fits[[which.min(map_dbl(candidate_fits, "value"))]]
+
   tibble(
     model = "M1", k = 2L,
     loglik = -fit$value, converged = fit$convergence == 0,
@@ -247,26 +322,38 @@ fit_M3 <- function(counts) {
   )
 }
 
-#' Interval-censored Normal -- see gaussian_pmf() and the header comment for
-#' what this is and why it's here (NOT another inflation-family model; a
-#' genuinely different generative story that can also produce boundary
-#' mass, purely from a wide-ish latent trait hitting a hard ceiling/floor).
+#' Interval-censored Normal + the SAME boundary-inflation term as M2 -- see
+#' gaussian_pmf() and the header comment above for what this is and why the
+#' inflation term had to be added (a censored Normal with no way to place
+#' mass at 1/10 couldn't be fairly compared to M2 at all). Structurally
+#' this is "M2 with the Beta-Binomial core swapped for a censored Normal
+#' core" -- same softmax3() inflation mechanism, same k = 4.
 #' NOTE: `mu` here is the Normal's location on the NATIVE 1-10 rating
 #' scale directly (e.g. 7.2), unlike M3's `mu`, which is the Beta-Binomial
 #' mean as a 0-1 fraction -- same name, deliberately different meaning,
 #' never compared to each other directly since each row's `params` list
-#' only ever holds its own model's fields.
+#' only ever holds its own model's fields. `pi1`/`pi10` mean exactly the
+#' same thing here as in M2/M3: estimated extra vote share at 1 and 10,
+#' on top of the core.
 fit_MN <- function(counts) {
   nll <- function(par) {
-    mu <- par[1]
-    sigma <- exp(par[2])
-    neg_loglik_multinom(counts, gaussian_pmf(mu, sigma))
+    mu <- par[1]; sigma <- exp(par[2])
+    sm <- softmax3(par[3], par[4])
+    f <- gaussian_pmf(mu, sigma)
+    p <- c(sm$pi1 + sm$p_none * f[1],
+           sm$p_none * f[2:9],
+           sm$pi10 + sm$p_none * f[10])
+    neg_loglik_multinom(counts, p)
   }
-  fit <- fit_with_restarts(nll, inits = c(5.5, log(2)))
+  fit <- fit_with_restarts(nll, inits = c(5.5, log(2), qlogis(0.05), qlogis(0.05)))
+  sm <- softmax3(fit$par[3], fit$par[4])
   tibble(
-    model = "MN", k = 2L,
+    model = "MN", k = 4L,
     loglik = -fit$value, converged = fit$convergence == 0,
-    params = list(list(mu = fit$par[1], sigma = exp(fit$par[2])))
+    params = list(list(
+      mu = fit$par[1], sigma = exp(fit$par[2]),
+      pi1 = sm$pi1, pi10 = sm$pi10
+    ))
   )
 }
 

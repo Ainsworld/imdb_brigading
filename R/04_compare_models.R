@@ -7,13 +7,16 @@
 ##      extra parameters harder -- with ~500 titles this comparison itself
 ##      is informative about whether the added complexity is earning its
 ##      keep in general or only on a few high-vote titles). Also includes
-##      MN (see 03_fit_models.R) -- a genuinely different, non-nested
-##      family (an interval-censored Normal, capable of distributions
-##      TIGHTER than a Binomial, which Beta-Binomial structurally cannot
-##      express). MN winning a title doesn't mean "M2's inflation idea is
-##      wrong" so much as "for this title, a ceiling/floor-censored latent
-##      trait explains the boundary mass at least as well as an explicit
-##      extra-votes term does" -- see the MN-vs-M2 count below.
+##      MN (see 03_fit_models.R) -- a Normal-core variant of M2: same
+##      boundary-inflation mechanism (softmax3 pi1/pi10) and same k = 4,
+##      but a capable of expressing distributions TIGHTER than a Binomial,
+##      which Beta-Binomial structurally cannot (its alpha+beta -> infinity
+##      limit IS a Binomial). Because both models carry their own
+##      inflation term, MN winning a title does NOT mean "M2's inflation
+##      idea is wrong" or "it's just a ceiling effect" -- it means only
+##      that, given the same boundary-spike mechanism, a censored Normal
+##      fits the smooth middle of the histogram better than a
+##      Beta-Binomial does for that title -- see the MN-vs-M2 count below.
 ##   2. Nested likelihood-ratio tests, because the M0/M2/M3 family is
 ##      actually nested: M0 (subset of M2 with pi1=pi10=0) subset of M2
 ##      (subset of M3 with c1_1=c1_10=0) subset of M3. LRT tells you, per
@@ -55,14 +58,16 @@ win_table_bic <- best_by(fits, "bic")
 message("Best model by AIC:"); print(win_table_aic)
 message("Best model by BIC:"); print(win_table_bic)
 
-## MN vs M2, specifically: same k (2 vs 4 -- MN is actually cheaper), so
-## this isn't about complexity penalties, it's about whether a completely
-## different generative story (wide latent trait + hard ceiling/floor)
-## explains the boundary mass at least as well as "smooth consensus + extra
-## votes." A title where MN wins (or is close) is one where "polarisation"
-## as this project defines it (see 07_polarisation_metrics.R) should be
-## read cautiously -- it may just be a wide-but-unimodal opinion running
-## into the 1-10 scale's hard edges, not any kind of separate contamination.
+## MN vs M2, specifically: SAME k (4 vs 4) and the SAME inflation
+## mechanism now, so this comparison isolates one clean question -- given
+## an identical boundary-spike term in both, does the smooth MIDDLE of the
+## histogram fit better as a Beta-Binomial or as a censored Normal? This
+## is deliberately NOT a test of whether polarisation is "real" -- both
+## models estimate their own pi1/pi10, so a title where MN wins still has
+## its own extra-votes estimate, just built on a different core shape.
+## Read a title flagged here as "the core-shape story --Beta-Binomial vs
+## Normal-- is closer than usual for this title," not as a reason to
+## doubt its polarisation figure from 07_polarisation_metrics.R.
 mn_vs_m2 <- fits |>
   filter(model %in% c("M2", "MN")) |>
   select(tconst, model, aic) |>
@@ -70,9 +75,9 @@ mn_vs_m2 <- fits |>
   mutate(mn_beats_m2 = MN < M2)
 
 message(
-  "Titles where MN (censored Normal) beats M2 (Beta-Binomial + inflation) on AIC: ",
+  "Titles where MN (censored Normal + inflation) beats M2 (Beta-Binomial + inflation) on AIC: ",
   sum(mn_vs_m2$mn_beats_m2, na.rm = TRUE), " / ", nrow(mn_vs_m2),
-  " -- read polarisation cautiously for these; likely ceiling/floor effect, not extra votes."
+  " -- means the smooth core fits better as a Normal for these, not that their polarisation is spurious."
 )
 write_csv(mn_vs_m2, "data/processed/mn_vs_m2.csv")
 
@@ -152,7 +157,7 @@ overlay_plot <- ggplot(plot_data, aes(x = rating)) +
   facet_wrap(~ paste0(primaryTitle, " (", startYear, ")"), scales = "free_y") +
   scale_x_continuous(breaks = 1:10) +
   labs(
-    title = "Observed vote histograms vs. M0 (smooth-only), M2 (+ extra votes), MN (censored Normal)",
+    title = "Observed vote histograms vs. M0 (smooth-only), M2 (Beta-Binomial + extra votes), MN (censored Normal + extra votes)",
     x = "Rating", y = "Proportion of votes", colour = "Model"
   ) +
   theme_minimal()
