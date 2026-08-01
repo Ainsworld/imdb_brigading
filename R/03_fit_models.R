@@ -121,7 +121,7 @@
 ##         proportion to distance (mean 7.8 -> 0.8 weight on rating 8, 0.2
 ##         on rating 7 -- Mark's own example). The ONLY new free parameter
 ##         is piA, how much vote-weight that anchor spike gets, bounded to
-##         at most 20% of votes (Mark's constraint, chosen to keep this a
+##         at most 10% of votes (Mark's constraint, chosen to keep this a
 ##         plausible "some people" story rather than letting it swallow
 ##         the whole distribution) via a scaled logistic transform.
 ##
@@ -178,7 +178,22 @@ softmax3 <- function(z1, z10) {
   # {no contamination, extra-1s, extra-10s} as a 3-way softmax with the
   # "no contamination" category fixed at reference log-odds 0. Guarantees
   # pi1, pi10 >= 0 and pi1 + pi10 <= 1 for any real z1, z10.
-  w <- c(1, exp(z1), exp(z10))
+  #
+  # Root cause of a real crash: this used to be `w <- c(1, exp(z1),
+  # exp(z10)); w <- w / sum(w)` -- textbook-unstable softmax. If BFGS's
+  # line search (unbounded, no reason not to) pushes z1 or z10 past ~710,
+  # exp() overflows to Inf; `Inf / Inf` in R is NaN, not an error, so
+  # optim() happily returns a "successful" fit with $value = NaN rather
+  # than throwing -- which then broke fit_with_restarts()'s own
+  # `fit$value < best$value` comparison (NA where TRUE/FALSE was needed),
+  # crashing the ENTIRE 5,043-title parallel run ~8% of the way through on
+  # one bad title. Fixed the standard way: subtract the max logit before
+  # exponentiating (mathematically identical -- softmax is shift-invariant
+  # -- but now the largest shifted logit is always exactly 0, so exp()
+  # never overflows; the smallest can safely underflow to 0, which is a
+  # correct, harmless answer, unlike Inf/NaN).
+  z <- c(0, z1, z10) - max(0, z1, z10)
+  w <- exp(z)
   w <- w / sum(w)
   list(p_none = w[1], pi1 = w[2], pi10 = w[3])
 }
@@ -292,6 +307,17 @@ core_mean_from_pmf <- function(pmf) {
 }
 
 neg_loglik_multinom <- function(counts, p) {
+  # Defensive guard, on top of the softmax3() fix: pmax(NaN, eps) returns
+  # NaN, not eps -- R's pmax/pmin propagate NaN by default -- so if `p`
+  # ever contains a NaN/Inf from a bad set of parameters (any future
+  # numerical corner, not just the one already fixed in softmax3), the old
+  # code would silently produce a NaN log-likelihood instead of erroring.
+  # optim() doesn't treat a NaN objective as an error -- it can return a
+  # "successful" fit with $value = NaN -- which then breaks
+  # fit_with_restarts()'s own comparison. Returning Inf here instead is
+  # the correct signal to optim() ("this point is invalid, move away from
+  # it"), and Inf compares just fine, unlike NaN.
+  if (any(!is.finite(p))) return(Inf)
   p <- pmax(p, eps)
   p <- p / sum(p)  # guard against tiny numerical drift
   -sum(counts * log(p))
@@ -310,7 +336,15 @@ fit_with_restarts <- function(nll_fn, inits, n_restarts = 3, seed_jitter = 0.5) 
       optim(start, nll_fn, method = "BFGS", control = list(maxit = 500)),
       error = function(e) NULL
     )
-    if (!is.null(fit) && (is.null(best) || fit$value < best$value)) best <- fit
+    ## is.finite() guard is the direct fix for the crash Mark hit: optim()
+    ## can return a "successful" result with a non-finite $value without
+    ## ever throwing an R error, so tryCatch()'s error handler alone isn't
+    ## enough -- this is what actually stops a NaN/Inf from ever being
+    ## compared or accepted as `best`.
+    if (!is.null(fit) && is.finite(fit$value) &&
+        (is.null(best) || fit$value < best$value)) {
+      best <- fit
+    }
   }
   best
 }
@@ -437,7 +471,7 @@ fit_M3 <- function(counts) {
 #' data (never fit -- see anchor_pmf_from_mean()'s own comment for why
 #' that's what keeps this a 1-df extension of M2 rather than a 2-df one).
 #' The only new free parameter is `piA`, mapped through a scaled logistic
-#' (`0.2 * plogis(.)`) so it can never exceed Mark's 20%-of-votes cap
+#' (`0.1 * plogis(.)`) so it can never exceed Mark's 10%-of-votes cap
 #' regardless of what the optimiser does with it. `piA` is carved off
 #' FIRST, and the remaining budget (`1 - piA`) is split between {no
 #' inflation, extra 1s, extra 10s} via the exact same softmax3() M2 uses
@@ -451,7 +485,7 @@ fit_M3 <- function(counts) {
 #'
 #' Same multi-start robustness practice as M1/MN's fixes, applied here
 #' pre-emptively rather than waiting to catch a degenerate fit visually:
-#' three starting values for piA (roughly 5%, 50%, 95% of the 20% cap)
+#' three starting values for piA (roughly 5%, 50%, 95% of the 10% cap)
 #' crossed with the same a/b/z1/z10 start M2 uses, rather than a single
 #' fixed start -- mixture-weight parameters are exactly the kind of thing
 #' that collapses to a corner (piA -> 0 or piA -> cap) under a badly-placed
@@ -462,7 +496,7 @@ fit_M4 <- function(counts) {
 
   nll <- function(par) {
     a <- exp(par[1]); b <- exp(par[2])
-    piA <- 0.2 * plogis(par[5])
+    piA <- 0.1 * plogis(par[5])
     sm  <- softmax3(par[3], par[4])
     remaining <- 1 - piA
     f <- bb_pmf(a, b)
@@ -568,9 +602,28 @@ fit_MN <- function(counts) {
 
 # ---- per-title driver --------------------------------------------------------
 
+## Wrapped in its own tryCatch so ONE pathological title can never again
+## take down an entire multi-thousand-title parallel run the way it just
+## did -- that crash aborted the whole future_pmap() call ~8% of the way
+## through 5,043 titles, losing everything already computed in that run.
+## softmax3()'s overflow bug (see its own comment) is now fixed at the
+## root, and fit_with_restarts()'s is.finite() guard should catch most
+## remaining numerical corners -- but this is the backstop: if a title
+## somehow still fails all the way through (every restart, every model),
+## it's skipped with a logged message rather than crashing the batch.
+## Skipped titles simply won't appear in the output -- compare
+## `by_title$tconst` against `results$tconst` (or check the message log)
+## to find and re-run them individually once this returns.
 fit_all_models <- function(counts, tconst, n_votes) {
-  fits <- bind_rows(
-    fit_M0(counts), fit_M1(counts), fit_M2(counts), fit_M3(counts), fit_MN(counts), fit_M4(counts)
+  fits <- tryCatch(
+    bind_rows(
+      fit_M0(counts), fit_M1(counts), fit_M2(counts), fit_M3(counts), fit_MN(counts), fit_M4(counts)
+    ),
+    error = function(e) {
+      message("SKIPPED ", tconst, " -- fitting failed: ", conditionMessage(e))
+      tibble(model = character(), k = integer(), loglik = double(),
+             converged = logical(), params = list())
+    }
   )
   fits |>
     mutate(
@@ -651,6 +704,17 @@ run_all_titles <- function(workers = max(1, parallel::detectCores() - 1)) {
   })
 
   plan(sequential)  # release the worker processes
+
+  ## Surface any titles fit_all_models() had to skip (see its own tryCatch)
+  ## rather than making Mark go looking for them.
+  skipped <- setdiff(by_title$tconst, unique(results$tconst))
+  if (length(skipped) > 0) {
+    message(
+      length(skipped), " title(s) skipped due to fitting failures -- see ",
+      "'SKIPPED ...' messages above. tconsts: ", paste(skipped, collapse = ", ")
+    )
+    writeLines(skipped, "data/processed/failed_fits.txt")
+  }
 
   write_csv(
     results |> select(-params),
