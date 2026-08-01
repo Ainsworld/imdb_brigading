@@ -1501,3 +1501,233 @@ would require a nested pair *within* the Normal family (inflation-free
 Normal vs Normal-plus-inflation, mirroring the M0->M2 LRT) rather than a
 head-to-head AIC comparison against M2 -- noted here as a possible future
 addition, not built, since it wasn't asked for.
+
+## Full-corpus bake-off (~5,043 titles): a real optimiser bug in M1, and
+## a matching fix applied to MN
+
+First full-corpus run with the corrected MN: M0 0.7%/0.8%, M1 11.7%/12.1%,
+M2 54.7%/55.4%, M3 1.7%/0.5%, MN 31.2%/31.1% (AIC/BIC). Mark then looked
+at the per-title fitted-vs-actual overlay and caught something the summary
+table alone didn't show: **M1's fitted curve for The Shawshank Redemption
+(tt0111161, 3.2M votes, >50% at rating 10) was a perfectly flat line at
+0.1 across every rating** -- pure Uniform, visibly wrong for a distribution
+this concentrated.
+
+Root cause: `cub_pmf(pi, xi) = pi*feeling(xi) + (1-pi)/10` reduces to
+exactly 1/10 for every cell when `pi = 0`, regardless of `xi` -- so the
+flat line meant the fit had collapsed to "no signal, pure noise." This is
+a well-known local-optimum trap in mixture models: near a badly-matched
+starting `xi`, increasing `pi`'s weight looks like it *worsens* the fit to
+a first-order optimiser (the feeling shape it would be upweighting doesn't
+resemble the data yet), so `pi` collapses toward 0 instead of `xi` moving
+to the correct region first. `fit_M1`'s old init (`qlogis(0.5)` for both
+params, i.e. "average rating 5.5", jittered by only +-0.5 SD) never had a
+realistic chance of escaping this basin for any meaningfully skewed title
+-- which is most successful titles, not just extreme ones.
+
+**Fix**: `fit_M1` now starts from a data-informed `xi` (inverting CUB's
+own mean formula, `xi = (10 - mean_rating)/9`, off the histogram's
+empirical mean) crossed with several `pi` starting levels, keeping the old
+symmetric start only as a fallback.
+
+**Consequence, confirmed by re-running the full corpus**: M1's win share
+jumped to 19.8%/20.6% -- up ~8pp, exactly the direction a broken-fit-getting-
+fixed can only move (a degenerate fit can never look better than a correct
+one, so the old number was a floor, not a true estimate). More
+informative than the size of the jump: **the gain came almost entirely out
+of M2's share** (54.7%->47.1%, 55.4%->47.4%, a ~7.6-8.0pp drop), while
+**MN's share didn't move AT ALL** (31.2%/31.1%, identical to the decimal,
+both before and after). That's not a coincidence -- it's exactly what
+should happen if M1's fix only corrected cases where M1 was being wrongly
+denied a win it should have had against M2 specifically (titles where a
+flat-uncertainty-plus-feeling shape and a Beta-Binomial-plus-inflation
+shape were already close competitors), with no mechanical channel for it
+to touch the unrelated M2-vs-MN comparison at all. A clean, reassuring
+internal-consistency signal that the fix did what it was supposed to and
+nothing else.
+
+**Same bug pattern, checked and pre-emptively fixed in MN.** Mark's own
+observation from the same overlay plot: MN tends to win (rarely
+decisively) on titles with a sharper, tighter modal spike, and he
+speculated Normal "could do better if it were allowed to have a mean
+outside of 1-10, as it could force the up-slope to be steeper for
+very high-rated titles." Worth being precise here: `mu` in `fit_MN` was
+**already** fully unconstrained (an identity-transformed parameter, no
+clip to 1-10) -- a Normal peaked beyond 10 is exactly what produces a
+steadily accelerating upslope across ratings 1-10 (all sitting in the
+rising left tail) with the excess absorbed into the rating-10 cell. The
+capability was already there; the open question was whether the
+optimiser, starting from a single fixed central point (`mu=5.5`) with a
+narrow jitter, would ever actually find that region for a sharply-peaked,
+high-vote title -- the exact same shape of pathology just found in M1.
+Fixed the same way, pre-emptively rather than waiting to catch it visually
+title-by-title: `fit_MN` now starts from the histogram's own empirical
+mean/SD (which can already sit outside 1-10 for a near-unanimous title),
+plus two starts deliberately probing further outside the range, plus the
+old default kept as a fallback.
+
+**New diagnostics added, both per Mark's direct requests:**
+
+- `fitted_core_probs()` (`03_fit_models.R`) -- the same idea as
+  `fitted_probs()`, but with any boundary-inflation term stripped out:
+  just the fitted core shape (Beta-Binomial or censored Normal), scaled
+  by the model's own `p_none = 1 - pi1 - pi10` -- the SAME scaling the
+  core gets inside the full mixture -- NOT renormalised to sum to 1 on
+  its own. First draft did renormalise to 1, which shifted the whole
+  curve upward relative to the full fit and the data across every
+  rating, not just the boundary cells; Mark caught this directly ("the
+  visual effect should be a simple divergence at the 1 + 10 points") and
+  it's fixed. `04_compare_models.R` now plots this alongside the full fit
+  (dashed vs solid) for the same 20 example titles, directly answering
+  Mark's ask to "give visual sight of the part of the curve not including
+  the 1/10 inflation" -- and operationalising his stated preference: "the
+  better model is the one with less need for extra 1s/10s, at least
+  systematically speaking."
+- `core_mean_from_pmf()` (`03_fit_models.R`) -- a family-agnostic "core
+  mean": the weighted mean rating implied by a model's own core pmf,
+  computed directly (`sum(1:10 * pmf) / sum(pmf)`), not read off a raw
+  parameter. For Beta-Binomial this is numerically identical to the
+  closed-form mean already used in `07_polarisation_metrics.R`, so
+  nothing changes there today -- but Mark flagged the general principle
+  directly: "the 'core mean' ... is not the mu from the model-fit, it's
+  the observed weighted mean of the scores generated by the non-inflated
+  part of the distribution," specifically because MN's `mu` is the
+  UNCENSORED Normal's mean, not the mean of the discretised,
+  boundary-absorbing distribution `gaussian_pmf()` actually produces --
+  and now that `mu` can sit outside 1-10 (see the MN init fix above), the
+  two can diverge substantially. `07_polarisation_metrics.R`'s `core_mean`
+  now goes through this function rather than the Beta-Binomial-specific
+  formula, so it stays correct if `core_mean` is ever computed from
+  whichever model wins per title rather than always M2.
+- `winner_by_tier` (`04_compare_models.R`, section 4) -- cross-tabs which
+  model wins on AIC by rating tier (low/medium/high, rank-based tertiles
+  of the histogram's own vote-weighted mean rating) and vote-count tier
+  (few/medium/many, rank-based tertiles of `n_votes`), written to
+  `winner_by_tier.csv` plus a stacked-bar plot. Deliberately uses the raw,
+  model-free mean rating for tiering, not any model's own `core_mean`, so
+  the tiering variable doesn't build in a dependency on whichever model
+  happens to win.
+
+Both still need a full-corpus re-run (`run_all_titles()`) before they
+reflect the M1/MN fixes -- not yet done as of this note.
+
+## Parallelising the full-corpus fit
+
+Mark's own observation: fitting is slow across the corpus, and the M1/MN
+initialisation fixes just made it slower still (4x more `optim()` calls
+for those two models specifically). Every title's fit is fully independent
+of every other title's, so this is a textbook embarrassingly-parallel
+loop. `run_all_titles()` now uses `future`/`furrr`'s `multisession` plan
+rather than `parallel::mclapply()` -- mclapply forks the process and is
+Unix/Mac-only, silently falling back to serial on Windows, which is Mark's
+platform (`C:\dev\...` paths). `future_pmap()` is close to a drop-in
+replacement for the plain `pmap()` this used to be. One real trade-off,
+not hidden: per-title progress messages may arrive batched/delayed from
+background workers rather than streaming live the way a single-process
+loop's did -- `progressr` would fix that properly but wasn't added, since
+a quick win was what got asked for, not a bigger dependency.
+
+**Caught in passing while wiring `04_compare_models.R` to source
+`05_visualise.R` for a shared colour palette**: `03_fit_models.R`'s last
+line, `fits <- run_all_titles()`, was live (not actually commented out,
+despite its own "Uncomment once..." comment saying it should be). Every
+script that sources `03_fit_models.R` purely for its function definitions
+-- `04_compare_models.R`, `05_visualise.R`, `07_polarisation_metrics.R` --
+was silently triggering a full, expensive corpus refit as a side effect of
+being sourced, and `04` sourcing `05` (which sources `03` again) would
+have triggered it a second time in the same run. Now genuinely commented
+out; run it yourself, deliberately, when you want to (re)fit.
+
+## M4: testing the anchoring hypothesis with one extra degree of freedom
+
+Prompted directly by Mark's own read of the core-only overlay plot across
+a random sample of 20 titles: MN sometimes gets closer to a title's true
+modal spike than M2 does, but "never really 'makes it,'" because MN's
+core still has to fit the whole shape, which generally does look
+Beta-Binomial-like. Mark's hypothesis: the residual, unexplained spike
+sits at whatever plain average IMDb actually displays -- an anchoring
+effect (see the literature discussion earlier in this history: Muchnik et
+al. 2013; Aceves & Chambers 2024) -- not at the fixed boundary values 1
+and 10 that M2's `pi1`/`pi10` already cover.
+
+**Design, and why it stays at exactly one extra degree of freedom.** `M4`
+is M2 plus a third inflation location. The obvious naive version would
+add a free location parameter for that third spike -- but that's two new
+degrees of freedom (location + weight), and Mark was explicit he wanted
+one. The fix: the anchor location isn't fit at all -- it's the
+histogram's own observed, vote-weighted mean (exactly what IMDb would
+display), computed once directly from the data and held fixed throughout
+optimisation, split between its two nearest integer ratings in proportion
+to distance (Mark's own example: mean 7.8 puts 0.8 weight on rating 8, 0.2
+on rating 7). The ONLY new free parameter is `piA`, how much vote-weight
+that fixed-location spike gets. `piA` is mapped through a scaled logistic
+(`0.2 * plogis(.)`), so it can never exceed Mark's stated 20%-of-votes cap
+regardless of what the optimiser finds -- carved off the total FIRST, with
+the remaining `1 - piA` budget split between {no inflation, extra 1s,
+extra 10s} via the exact same `softmax3()` M2 already uses.
+
+**Genuinely nested, unlike MN.** M2 is exactly M4's `piA = 0` special
+case -- so `04_compare_models.R` runs a real 1-df likelihood-ratio test,
+`M2 -> M4`, directly answering Mark's own framing: "whether this is
+supported by the DF overhead of another degree of freedom." This is a
+cleaner test than MN ever offered (MN is a different parametric family,
+AIC/BIC-only, no valid LRT).
+
+**What M4 doesn't resolve, on principle, not oversight.** A significant
+M2->M4 result would show the anchor-shaped inflation term earns its
+keep statistically. It would NOT, by itself, prove anchoring is the
+mechanism -- a spike at the observed mean is equally consistent with
+"genuine, non-anchored consensus already sits near its own mean" (true of
+any roughly unimodal distribution, anchored or not) as with an actual
+anchoring process. Distinguishing those needs the kind of test discussed
+earlier (vote-count/age moderation, cross-platform comparison, or a true
+experiment) -- M4 tests whether there's a real, DF-justified spike at that
+location, not why it's there.
+
+**Applied the same multi-start robustness fix as M1/MN, pre-emptively.**
+Mixture-weight parameters are exactly the kind of thing that collapses to
+a corner (`piA -> 0` or `piA -> cap`) under a single badly-placed start,
+per the lesson from M1's degenerate Shawshank fit. `fit_M4` tries three
+starting values for `piA` (roughly 5%, 50%, and 95% of the 20% cap)
+crossed with M2's own `a`/`b`/`z1`/`z10` start, rather than waiting to
+catch a bad fit visually title-by-title as happened with M1.
+
+**Charts**: M1 added back into `04_compare_models.R`'s overlay plots per
+Mark's direct request (previously excluded after the M3 pivot, before M1's
+own optimiser bug was known about); M4 added alongside it, since it's the
+new candidate under test. `04` now sources `05_visualise.R` for
+`model_colours`, so every plot in the project uses the same colour per
+model.
+
+**Mark's own plan for reading M4's results once they exist** (not yet
+built, no fresh M4 fits to test it against): the sharpest discriminating
+test isn't "does M4 win on AIC/LRT" in general, but specifically titles
+where the polarised votes (`pi1`/`pi10`) point in the OPPOSITE direction
+from the smooth core (e.g. core says "bad," the extra 1s/10s skew the
+overall picture "good," or vice versa -- large `|polarised_divergence|`
+with a sign flip relative to `core_mean`'s own position on the scale).
+`M4`'s anchor location is deliberately the FULL observed mean (including
+the 1s/10s), so for these conflicted titles it sits somewhere pulled away
+from the core's own true centre, toward wherever the boundary votes skew
+it. If that pulled-away location is where the extra spike actually needs
+to sit (real, LRT-significant `piA`), that's real evidence for anchoring
+specifically -- the "extra middle mass" is tracking the artificially-skewed
+displayed number, not the core's own honest centre. If the spike instead
+sits at the core's own natural centre regardless (or M4 doesn't win on
+these titles at all), that favours "some titles just have a genuinely
+tighter true consensus" over anchoring. Worth building as a follow-up
+analysis (stratifying the M2->M4 LRT result by `polarised_divergence`
+sign/magnitude from `07_polarisation_metrics.R`) once a fresh corpus run
+with M4 exists.
+
+## Progress display for run_all_titles()
+
+Added `progressr` (`install.packages("progressr")`), replacing the
+per-title `message()` calls entirely rather than running alongside them --
+plain `message()` doesn't reliably stream live from background
+`multisession` workers (flagged as a known trade-off when parallelising
+was added), whereas `progressr::progressor()` is specifically built to
+relay progress from inside a future back to the main session in real
+time. Defaults to a plain `txtprogressbar` handler (no extra dependency
+beyond progressr itself); swap for `handlers("cli")` if the `cli` package
+is available and a nicer bar is wanted.

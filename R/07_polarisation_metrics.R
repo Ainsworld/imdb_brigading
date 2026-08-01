@@ -103,7 +103,17 @@ polarisation_metrics <- function(fits, floor = polarisation_floor) {
     ) |>
     ungroup() |>
     mutate(
-      core_mean       = 1 + 9 * a / (a + b),
+      ## Computed via the model-agnostic core_mean_from_pmf() (03_fit_models.R)
+      ## rather than the closed-form Beta-Binomial mean, on principle: "core
+      ## mean" should always be the observed weighted mean of the ratings the
+      ## non-inflated part of the distribution generates, not a raw model
+      ## parameter -- for Beta-Binomial the two are numerically identical
+      ## (this line's answer doesn't change), but the closed form does NOT
+      ## generalise to other core families (MN's mu, in particular, is not
+      ## the mean of its own censored distribution -- see that function's
+      ## doc comment), so this is the version to keep using if core_mean
+      ## is ever computed from a title's winning model rather than always M2.
+      core_mean       = core_mean_from_pmf(bb_pmf(a, b)),
       polarisation    = pi1 + pi10,
       polarised_mean  = if_else(
         polarisation > floor, (pi1 * 1 + pi10 * 10) / polarisation, NA_real_

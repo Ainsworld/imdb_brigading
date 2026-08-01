@@ -17,23 +17,34 @@
 ##      that, given the same boundary-spike mechanism, a censored Normal
 ##      fits the smooth middle of the histogram better than a
 ##      Beta-Binomial does for that title -- see the MN-vs-M2 count below.
-##   2. Nested likelihood-ratio tests, because the M0/M2/M3 family is
-##      actually nested: M0 (subset of M2 with pi1=pi10=0) subset of M2
-##      (subset of M3 with c1_1=c1_10=0) subset of M3. LRT tells you, per
-##      title, whether the extra flexibility is buying a statistically
-##      real improvement in fit rather than just chasing noise in a
-##      10-cell multinomial. MN is deliberately EXCLUDED from this section
-##      -- it's not nested in the M0/M2/M3 chain at all (different
-##      parametric family entirely), so a likelihood-ratio test against it
-##      wouldn't have a valid null distribution. AIC/BIC (section 1) is the
-##      only valid way to compare MN against the others.
+##      Also includes M4 (see 03_fit_models.R) -- M2 plus a third, FIXED-
+##      location inflation term at the histogram's own observed mean,
+##      testing Mark's anchoring hypothesis with exactly one extra degree
+##      of freedom.
+##   2. Nested likelihood-ratio tests. M0/M2/M3 are nested (M0 subset of M2
+##      with pi1=pi10=0, subset of M3 with c1_1=c1_10=0), and M4 is ALSO
+##      nested over M2 specifically (M2 is exactly M4's piA=0 case) --
+##      LRT tells you, per title, whether the extra flexibility is buying
+##      a statistically real improvement in fit rather than just chasing
+##      noise in a 10-cell multinomial. MN is deliberately EXCLUDED from
+##      this section -- it's not nested in the M0/M2/M3/M4 chain at all
+##      (different parametric family entirely), so a likelihood-ratio test
+##      against it wouldn't have a valid null distribution. AIC/BIC
+##      (section 1) is the only valid way to compare MN against the others.
 ##   3. Fitted-vs-actual histogram overlays for a stratified subsample --
 ##      the graphical/posterior-predictive check that should override (1)
 ##      and (2) if a model wins on paper but visibly misses the shape.
+##      Includes a second version with each model's boundary-inflation
+##      term stripped out (core shape only) -- see fitted_core_probs() in
+##      03_fit_models.R -- per Mark's own framing: the better model is the
+##      one that needs LESS extra 1s/10s to reach a given level of fit.
+##   4. Which kinds of titles does each model win, by rating level and
+##      vote count -- a cross-tab, not just an aggregate win-rate.
 
 library(tidyverse)
 source("R/00_db.R")
 source("R/03_fit_models.R")  # for bb_pmf(), cub_pmf(), softmax3(), fitted_probs()
+source("R/05_visualise.R")   # for model_colours, so every plot in the project uses the same palette
 
 ## Reads from the DuckDB warehouse as of the last rehydrate_db() call, not
 ## live from disk -- run rehydrate_db() first if you've fetched more titles
@@ -81,6 +92,19 @@ message(
 )
 write_csv(mn_vs_m2, "data/processed/mn_vs_m2.csv")
 
+## Mark's own visual read of the overlay plot: MN "wins, though rarely
+## decisively." Quantify that rather than just eyeballing it -- median
+## |AIC gap| to the runner-up, split by who actually won.
+mn_vs_m2_margins <- mn_vs_m2 |> mutate(margin = abs(MN - M2))
+
+message(
+  "Median AIC margin when MN wins: ",
+  round(median(mn_vs_m2_margins$margin[mn_vs_m2_margins$mn_beats_m2], na.rm = TRUE), 2),
+  "  |  when M2 wins: ",
+  round(median(mn_vs_m2_margins$margin[!mn_vs_m2_margins$mn_beats_m2], na.rm = TRUE), 2),
+  " (bigger margin = more decisive win; near-zero means the two are practically indistinguishable for that title)"
+)
+
 # delta-AIC relative to the best model, per title -- shows not just "who
 # wins" but by how much, and whether a losing model is close or way off
 delta_aic <- fits |>
@@ -93,6 +117,11 @@ delta_aic <- fits |>
 # M2 -> M3 adds 2 df (c1_1, c1_10 freed from zero) -- note M3 has MORE total
 # params (6) than M2 (4), but M2 is recovered from M3 by fixing c1_1=c1_10=0,
 # so the LRT direction is M2 (restricted) vs M3 (full), 2 df.
+# M2 -> M4 adds 1 df (piA freed from zero -- the anchor location itself is
+# fixed/data-derived, not fitted, so it never counts as a parameter). This
+# is the direct test of Mark's own question: does the anchoring component
+# earn its single extra degree of freedom, or is it chasing noise the way
+# M3's extra 2 df mostly didn't?
 
 lrt_table <- fits |>
   select(tconst, model, loglik) |>
@@ -101,7 +130,9 @@ lrt_table <- fits |>
     lr_stat_M0_M2 = 2 * (M2 - M0),
     p_M0_M2       = pchisq(lr_stat_M0_M2, df = 2, lower.tail = FALSE),
     lr_stat_M2_M3 = 2 * (M3 - M2),
-    p_M2_M3       = pchisq(lr_stat_M2_M3, df = 2, lower.tail = FALSE)
+    p_M2_M3       = pchisq(lr_stat_M2_M3, df = 2, lower.tail = FALSE),
+    lr_stat_M2_M4 = 2 * (M4 - M2),
+    p_M2_M4       = pchisq(lr_stat_M2_M4, df = 1, lower.tail = FALSE)
   )
 
 message(
@@ -112,6 +143,10 @@ message(
   "Titles where M3 beats M2 at p < .05: ",
   sum(lrt_table$p_M2_M3 < 0.05, na.rm = TRUE), " / ", nrow(lrt_table)
 )
+message(
+  "Titles where M4 (anchoring) beats M2 at p < .05: ",
+  sum(lrt_table$p_M2_M4 < 0.05, na.rm = TRUE), " / ", nrow(lrt_table)
+)
 
 write_csv(lrt_table, "data/processed/lrt_results.csv")
 
@@ -120,21 +155,21 @@ write_csv(lrt_table, "data/processed/lrt_results.csv")
 # one title per year_bin (highest-vote title in that bin), for a compact
 # visual sanity check spanning the full time range
 example_tconsts <- titles |>
-  group_by(year_bin) |>
-  slice_max(numVotes, n = 1, with_ties = FALSE) |>
-  ungroup() |>
+  #group_by(year_bin) |> slice_max(numVotes, n = 2, with_ties = FALSE) |> ungroup() |>
+  slice_sample(n = 20) |>
   pull(tconst)
 
 histograms_raw <- db_read_histograms() |>
   complete(tconst, rating = 1:10, fill = list(vote_count = 0))
 
-## M0/M2/MN, not M0/M3 -- M2 is the model the bake-off actually favours and
-## the one 07_polarisation_metrics.R's communicable summary is built from
-## (see 03_fit_models.R's header on the M3 pivot); MN is the competing
-## ceiling-effect story, worth seeing on the same axes as M2 rather than
-## just as an AIC number.
+## M0/M1/M2/MN/M4, not M3 -- M2 is the model the bake-off actually favours
+## and the one 07_polarisation_metrics.R's communicable summary is built
+## from (see 03_fit_models.R's header on the M3 pivot); MN is the
+## Normal-core alternative; M4 is the new anchoring-component model.
+## M1 added back in per Mark's direct request, after seeing it fixed and
+## taking a bigger win share than the broken version implied.
 plot_data <- fits |>
-  filter(tconst %in% example_tconsts, model %in% c("M0", "M2", "MN")) |>
+  filter(tconst %in% example_tconsts, model %in% c("M0", "M1", "M2", "MN", "M4")) |>
   rowwise() |>
   mutate(fitted = list(fitted_probs(model, params))) |>
   ungroup() |>
@@ -150,19 +185,117 @@ plot_data <- fits |>
   ) |>
   left_join(titles |> select(tconst, primaryTitle, startYear), by = "tconst")
 
-overlay_plot <- ggplot(plot_data, aes(x = rating)) +
-  geom_col(aes(y = observed_prop), fill = "grey80") +
-  geom_line(aes(y = fitted, colour = model, group = model), linewidth = 1) +
-  geom_point(aes(y = fitted, colour = model), size = 1.5) +
+ggplot(plot_data, aes(x = rating)) +
+  geom_col(aes(y = observed_prop), position = "identity", fill = "grey80") +
+  geom_line(aes(y = fitted, colour = model, group = model), linewidth = 1, alpha = 0.7) +
+  #geom_point(aes(y = fitted, colour = model), size = 1.5) +
   facet_wrap(~ paste0(primaryTitle, " (", startYear, ")"), scales = "free_y") +
   scale_x_continuous(breaks = 1:10) +
+  scale_colour_manual(values = model_colours) +
   labs(
-    title = "Observed vote histograms vs. M0 (smooth-only), M2 (Beta-Binomial + extra votes), MN (censored Normal + extra votes)",
+    title = "Observed vote histograms vs. M0 (smooth-only), M1 (CUB), M2 (+ extra votes), MN (Normal core), M4 (+ anchoring)",
     x = "Rating", y = "Proportion of votes", colour = "Model"
   ) +
   theme_minimal()
 
-ggsave("data/processed/fitted_vs_actual.png", overlay_plot, width = 12, height = 8, dpi = 150)
+ggsave("data/processed/fitted_vs_actual.png", width = 12, height = 8, dpi = 150)
+
+## Same 20 titles, same observed bars -- but M2, MN, and M4 each also get
+## a dashed line showing their own core shape (bb_pmf / gaussian_pmf) with
+## every inflation term stripped out entirely, using the SAME fitted core
+## parameters as the solid full-fit line. Per Mark's framing: the more the
+## dashed line already looks like the data on its own, the less that model
+## is leaning on inflation to get there -- "the better model is the one
+## with less need for extra 1s/10s, at least systematically speaking." M0
+## and M1 have no inflation term to strip, so they only get the one
+## (solid) line each, included as a reference. NOTE: with M1 and M4 added
+## this plot now carries 5 solid + 3 dashed = 8 lines per facet -- if
+## that's too busy, trim the `model %in% c(...)` filters below back down.
+plot_data_core <- fits |>
+  filter(tconst %in% example_tconsts, model %in% c("M2", "MN", "M4")) |>
+  rowwise() |>
+  mutate(fitted = list(fitted_core_probs(model, params))) |>
+  ungroup() |>
+  select(tconst, model, fitted) |>
+  unnest_longer(fitted, indices_to = "rating_idx") |>
+  mutate(rating = rating_idx, curve = "core only (no extra 1s/10s)") |>
+  left_join(
+    histograms_raw |>
+      group_by(tconst) |>
+      mutate(observed_prop = vote_count / sum(vote_count)) |>
+      ungroup(),
+    by = c("tconst", "rating")
+  ) |>
+  left_join(titles |> select(tconst, primaryTitle, startYear), by = "tconst")
+
+plot_data_combined <- bind_rows(plot_data |> mutate(curve = "full fit"), plot_data_core)
+
+ggplot(plot_data_combined, aes(x = rating)) +
+  geom_col(aes(y = observed_prop), position = "identity", fill = "grey80") +
+  geom_line(aes(y = fitted, colour = model, linetype = curve,
+                group = interaction(model, curve)), linewidth = 1, alpha = 0.7) +
+  facet_wrap(~ paste0(primaryTitle, " (", startYear, ")"), scales = "free_y") +
+  scale_x_continuous(breaks = 1:10) +
+  scale_colour_manual(values = model_colours) +
+  scale_linetype_manual(values = c(
+    "full fit" = "solid", "core only (no extra 1s/10s)" = "dashed"
+  )) +
+  labs(
+    title = "Full fit (solid) vs. each model's own core shape with all inflation stripped out (dashed, M2/MN/M4 only)",
+    subtitle = "A model leaning less on the solid-to-dashed gap is capturing more of the shape without extra votes",
+    x = "Rating", y = "Proportion of votes", colour = "Model", linetype = "Curve"
+  ) +
+  theme_minimal()
+
+ggsave("data/processed/fitted_vs_actual_core_only.png", width = 12, height = 8, dpi = 150)
+
+# ---- 4. which kinds of titles does each model win? -------------------------
+# Mark's direct ask, after seeing MN win more often on tighter-than-Binomial
+# titles: characterise which titles each model wins by RATING LEVEL and
+# VOTE COUNT, not just an aggregate win-rate. Tiers are rank-based tertiles
+# (ntile()), not fixed cutoffs, so they adapt to this corpus's own
+# distribution rather than being distorted by numVotes' heavy right skew.
+# Rating tier uses the RAW, model-free vote-weighted mean rating straight
+# from the histogram -- deliberately, so the tiering variable doesn't build
+# in a dependency on whichever model happens to fit best for a title.
+title_summary <- histograms_raw |>
+  group_by(tconst) |>
+  summarise(
+    mean_rating = sum(rating * vote_count) / sum(vote_count),
+    n_votes = sum(vote_count),
+    .groups = "drop"
+  ) |>
+  mutate(
+    rating_tier = factor(ntile(mean_rating, 3), labels = c("low", "medium", "high")),
+    votes_tier  = factor(ntile(n_votes, 3), labels = c("few", "medium", "many"))
+  )
+
+winner_by_tier <- fits |>
+  group_by(tconst) |>
+  slice_min(order_by = aic, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  select(tconst, model) |>
+  left_join(title_summary, by = "tconst") |>
+  count(rating_tier, votes_tier, model) |>
+  group_by(rating_tier, votes_tier) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |>
+  ungroup()
+
+message("Win rate (AIC) by rating tier x vote tier:")
+print(winner_by_tier |> arrange(rating_tier, votes_tier, desc(pct)))
+write_csv(winner_by_tier, "data/processed/winner_by_tier.csv")
+
+ggplot(winner_by_tier, aes(x = votes_tier, y = pct, fill = model)) +
+  geom_col(position = "stack") +
+  facet_wrap(~ rating_tier, labeller = labeller(rating_tier = \(x) paste("Rating:", x))) +
+  labs(
+    title = "Which model wins on AIC, by rating level and vote count",
+    x = "Votes tier", y = "Share of titles (%)", fill = "Model"
+  ) +
+  theme_minimal()
+
+ggsave("data/processed/winner_by_tier.png", width = 9, height = 4, dpi = 150)
 
 message("Comparison artefacts written to data/processed/: ",
-        "lrt_results.csv, fitted_vs_actual.png")
+        "lrt_results.csv, fitted_vs_actual.png, fitted_vs_actual_core_only.png, ",
+        "winner_by_tier.csv, winner_by_tier.png")

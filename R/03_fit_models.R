@@ -99,6 +99,37 @@
 ##         Still excluded from the M0/M2/M3 LRT chain (different core
 ##         family, not nested with Beta-Binomial), so AIC/BIC
 ##         (04_compare_models.R) remains the only valid comparison.
+##
+##   M4 -- M2 plus a THIRD inflation location, testing Mark's anchoring
+##         hypothesis: watching the core-only overlay plot (fitted_core_probs()),
+##         some titles (8 1/2 Weeks, The House of Black and White, ...) show
+##         a modal spike neither M2's Beta-Binomial nor MN's censored Normal
+##         core ever quite reaches -- MN gets closer some of the time but
+##         "never makes it," because its core still has to fit the WHOLE
+##         shape, which generally does look Beta-Binomial-like. Mark's
+##         hypothesis: that residual spike sits at whatever plain average
+##         IMDb actually displays (an anchoring effect -- see the literature
+##         discussion earlier in this project's history), not at the fixed
+##         boundary values 1/10 that M2's pi1/pi10 already cover.
+##
+##         Deliberately NOT a free location parameter, precisely to keep
+##         this to one extra degree of freedom rather than two: the anchor
+##         location is the histogram's OWN observed vote-weighted mean
+##         (exactly what IMDb would display), computed once directly from
+##         the data (see anchor_pmf_from_mean()) and held FIXED during
+##         fitting, split between its two nearest integer ratings in
+##         proportion to distance (mean 7.8 -> 0.8 weight on rating 8, 0.2
+##         on rating 7 -- Mark's own example). The ONLY new free parameter
+##         is piA, how much vote-weight that anchor spike gets, bounded to
+##         at most 20% of votes (Mark's constraint, chosen to keep this a
+##         plausible "some people" story rather than letting it swallow
+##         the whole distribution) via a scaled logistic transform.
+##
+##         M2 is exactly the piA = 0 special case of M4 -- genuinely
+##         nested, unlike MN -- so M2 -> M4 gets a proper 1-df
+##         likelihood-ratio test in 04_compare_models.R, directly answering
+##         Mark's own question: does this extra degree of freedom earn its
+##         keep, or is it chasing noise the way M3's did?
 
 library(tidyverse)
 library(extraDistr)  # dbbinom()
@@ -107,6 +138,8 @@ source("R/00_db.R")
 m <- 10L        # number of rating categories
 size <- m - 1L  # Beta-Binomial size parameter (ratings 1..10 <-> 0..9)
 eps <- 1e-12
+e1  <- c(1, rep(0, m - 1))  # indicator vector for rating 1, used by M2/M3/M4/MN
+e10 <- c(rep(0, m - 1), 1)  # indicator vector for rating 10, used by M2/M3/M4/MN
 
 # ---- shared helpers --------------------------------------------------------
 
@@ -150,6 +183,26 @@ softmax3 <- function(z1, z10) {
   list(p_none = w[1], pi1 = w[2], pi10 = w[3])
 }
 
+## Point-mass pmf for M4's "anchoring" component: all its weight split
+## between the two integer ratings nearest `anchor_mean` (the histogram's
+## own observed, vote-weighted average -- i.e. IMDb's own displayed
+## average), in proportion to distance -- e.g. mean 7.8 puts 0.8 on rating
+## 8 and 0.2 on rating 7. `anchor_mean` is a FIXED, data-derived location,
+## never fit -- see fit_M4()'s doc comment for why that matters (keeps
+## this a 1-df extension of M2, not a 2-df one). Guards the edge case
+## where anchor_mean lands exactly on an integer (frac = 0, floor_r ==
+## ceil_r after the min() clamp at the top of the scale) by accumulating
+## into the same cell rather than overwriting.
+anchor_pmf_from_mean <- function(anchor_mean) {
+  floor_r <- floor(anchor_mean)
+  frac    <- anchor_mean - floor_r
+  ceil_r  <- min(floor_r + 1, m)
+  pmf <- rep(0, m)
+  pmf[floor_r] <- pmf[floor_r] + (1 - frac)
+  pmf[ceil_r]  <- pmf[ceil_r] + frac
+  pmf
+}
+
 # Given a fitted model's name and its params list (as stored in the `params`
 # list-column produced below), return the length-10 fitted probability
 # vector for ratings 1:10. Shared by 04_compare_models.R (posterior-predictive
@@ -177,8 +230,65 @@ fitted_probs <- function(model, params) {
       c(params$pi1 + (1 - params$pi1 - params$pi10) * f[1],
         (1 - params$pi1 - params$pi10) * f[2:9],
         params$pi10 + (1 - params$pi1 - params$pi10) * f[10])
+    },
+    M4 = {
+      f <- bb_pmf(params$a, params$b)
+      p_none <- 1 - params$pi1 - params$pi10 - params$piA
+      p_none * f + params$pi1 * e1 + params$pi10 * e10 +
+        params$piA * anchor_pmf_from_mean(params$anchor_mean)
     }
   )
+}
+
+#' Same idea as fitted_probs(), but with the boundary-inflation term's
+#' CONTRIBUTION removed rather than the bare core renormalised to sum to 1
+#' on its own -- scaled by the model's own `1 - pi1 - pi10` (its
+#' "p_none"), the SAME scaling the core gets inside the full mixture. The
+#' returned vector does NOT sum to 1 for M2/M3/MN (it sums to p_none) --
+#' deliberately: the point is for this curve to sit at the SAME SCALE as
+#' fitted_probs()'s full-mixture curve everywhere, so the two only
+#' visibly diverge where the inflation term actually adds mass -- ratings
+#' 1 and 10, nowhere else. An earlier version renormalised the bare core
+#' pmf to sum to 1 on its own, which shifted the whole curve upward
+#' relative to both the full fit and the observed data across every
+#' rating, not just the boundary cells -- Mark caught this directly: "the
+#' visual effect should be a simple divergence at the 1 + 10 points," not
+#' a gap running the whole width of the plot. For M0/M1 (no inflation
+#' term at all, p_none = 1 implicitly) this is identical to fitted_probs().
+fitted_core_probs <- function(model, params) {
+  switch(model,
+    M0 = bb_pmf(params$a, params$b),
+    M1 = cub_pmf(params$pi, params$xi),
+    M2 = (1 - params$pi1 - params$pi10) * bb_pmf(params$a, params$b),
+    M3 = (1 - params$pi1 - params$pi10) * bb_pmf(params$a, params$b),
+    MN = (1 - params$pi1 - params$pi10) * gaussian_pmf(params$mu, params$sigma),
+    M4 = (1 - params$pi1 - params$pi10 - params$piA) * bb_pmf(params$a, params$b)
+  )
+}
+
+#' Weighted mean rating implied by a pmf over ratings 1:10. Does not need
+#' to sum to 1 (normalises internally via the division), so this works
+#' equally well on a bare core pmf (bb_pmf()/gaussian_pmf() output, sums
+#' to 1) or a p_none-scaled core contribution (fitted_core_probs()'s
+#' M2/M3/MN output, sums to p_none < 1) -- same answer either way, since
+#' scaling both numerator and denominator by the same constant cancels.
+#'
+#' Always compute a "core mean" this way -- from the model's OWN core pmf
+#' -- rather than reaching for a raw parameter that happens to be named
+#' similarly. For Beta-Binomial (M0/M2/M3) this is numerically identical
+#' to the textbook closed form (1 + size*a/(a+b)) -- just a different
+#' route to the same number, included here for verification, not because
+#' M2's own core_mean in 07_polarisation_metrics.R needed to change. It is
+#' NOT generally identical to a raw parameter for other families: MN's own
+#' `mu` is the mean of the UNCENSORED Normal, not the mean of the
+#' discretised, boundary-absorbing distribution gaussian_pmf() actually
+#' produces -- and now that fit_MN's `mu` is free to sit outside 1-10 (see
+#' its own doc comment for why), the two can diverge substantially. Using
+#' raw `mu` as a stand-in "core mean" for MN would be wrong; this function
+#' is the correct, family-agnostic way to get it, whichever core family
+#' ends up in use.
+core_mean_from_pmf <- function(pmf) {
+  sum((1:10) * pmf) / sum(pmf)
 }
 
 neg_loglik_multinom <- function(counts, p) {
@@ -322,6 +432,68 @@ fit_M3 <- function(counts) {
   )
 }
 
+#' M2 plus Mark's "anchoring" component -- see the header comment for the
+#' full motivation. `anchor_mean` is computed ONCE directly from the raw
+#' data (never fit -- see anchor_pmf_from_mean()'s own comment for why
+#' that's what keeps this a 1-df extension of M2 rather than a 2-df one).
+#' The only new free parameter is `piA`, mapped through a scaled logistic
+#' (`0.2 * plogis(.)`) so it can never exceed Mark's 20%-of-votes cap
+#' regardless of what the optimiser does with it. `piA` is carved off
+#' FIRST, and the remaining budget (`1 - piA`) is split between {no
+#' inflation, extra 1s, extra 10s} via the exact same softmax3() M2 uses
+#' -- so pi1 + pi10 + piA + p_none always sums to exactly 1, for any
+#' parameter values, with no risk of a negative p_none.
+#'
+#' M2 is exactly the piA = 0 special case of this (softmax3's own split
+#' of the remaining 1-0=1 budget is identical to M2's), so this is
+#' genuinely nested over M2 -- a valid 1-df likelihood-ratio test,
+#' unlike MN -- see 04_compare_models.R.
+#'
+#' Same multi-start robustness practice as M1/MN's fixes, applied here
+#' pre-emptively rather than waiting to catch a degenerate fit visually:
+#' three starting values for piA (roughly 5%, 50%, 95% of the 20% cap)
+#' crossed with the same a/b/z1/z10 start M2 uses, rather than a single
+#' fixed start -- mixture-weight parameters are exactly the kind of thing
+#' that collapses to a corner (piA -> 0 or piA -> cap) under a badly-placed
+#' single start.
+fit_M4 <- function(counts) {
+  anchor_mean <- sum(counts * seq_len(m)) / sum(counts)
+  anchor_pmf  <- anchor_pmf_from_mean(anchor_mean)
+
+  nll <- function(par) {
+    a <- exp(par[1]); b <- exp(par[2])
+    piA <- 0.2 * plogis(par[5])
+    sm  <- softmax3(par[3], par[4])
+    remaining <- 1 - piA
+    f <- bb_pmf(a, b)
+    p <- remaining * (sm$p_none * f + sm$pi1 * e1 + sm$pi10 * e10) + piA * anchor_pmf
+    neg_loglik_multinom(counts, p)
+  }
+
+  init_candidates <- list(
+    c(log(2), log(2), qlogis(0.05), qlogis(0.05), qlogis(0.05)),  # piA ~ 1% of votes
+    c(log(2), log(2), qlogis(0.05), qlogis(0.05), qlogis(0.50)),  # piA ~ 10% of votes
+    c(log(2), log(2), qlogis(0.05), qlogis(0.05), qlogis(0.95))   # piA ~ 19% of votes
+  )
+  candidate_fits <- init_candidates |>
+    map(\(inits) fit_with_restarts(nll, inits = inits)) |>
+    compact()
+  fit <- candidate_fits[[which.min(map_dbl(candidate_fits, "value"))]]
+
+  piA <- 0.2 * plogis(fit$par[5])
+  sm  <- softmax3(fit$par[3], fit$par[4])
+  remaining <- 1 - piA
+  tibble(
+    model = "M4", k = 5L,
+    loglik = -fit$value, converged = fit$convergence == 0,
+    params = list(list(
+      a = exp(fit$par[1]), b = exp(fit$par[2]),
+      pi1 = remaining * sm$pi1, pi10 = remaining * sm$pi10, piA = piA,
+      anchor_mean = anchor_mean
+    ))
+  )
+}
+
 #' Interval-censored Normal + the SAME boundary-inflation term as M2 -- see
 #' gaussian_pmf() and the header comment above for what this is and why the
 #' inflation term had to be added (a censored Normal with no way to place
@@ -335,6 +507,27 @@ fit_M3 <- function(counts) {
 #' only ever holds its own model's fields. `pi1`/`pi10` mean exactly the
 #' same thing here as in M2/M3: estimated extra vote share at 1 and 10,
 #' on top of the core.
+#' `mu` is already fully unconstrained here (par[1] enters with an identity
+#' transform, no clip to 1-10) -- gaussian_pmf() happily accepts mu outside
+#' that range, and that's exactly what lets MN express a steep, accelerating
+#' upslope for a heavily-skewed title: ratings 1-10 all sit in the rising
+#' left tail of a Normal whose peak lies beyond 10, so density keeps
+#' increasing all the way to the rating-10 cell, which then absorbs
+#' whatever's left of the tail beyond 9.5. Mark's own hunch, watching the
+#' fitted-vs-actual overlay: "I imagine Normal could do better if it were
+#' allowed to have a mean outside of 1-10" -- it already is allowed to;
+#' the question is whether the optimiser ever finds that region.
+#'
+#' It may well not have been: this had the SAME initialisation pathology
+#' fit_M1 turned out to have -- a single, fixed, central start (mu=5.5)
+#' plus a narrow jitter, which a gradient-based search may never carry far
+#' enough from the middle of the scale to discover an outside-range mu
+#' improves the fit, especially for a sharply peaked, high-vote title where
+#' the likelihood surface is correspondingly sharp. Fixed the same way:
+#' start from the histogram's own empirical mean/SD (which can already sit
+#' outside 1-10 for a near-unanimous title) plus two deliberate probes
+#' pushed further outside the range, alongside the old symmetric default
+#' as a fallback -- keep whichever converges best.
 fit_MN <- function(counts) {
   nll <- function(par) {
     mu <- par[1]; sigma <- exp(par[2])
@@ -345,7 +538,23 @@ fit_MN <- function(counts) {
            sm$pi10 + sm$p_none * f[10])
     neg_loglik_multinom(counts, p)
   }
-  fit <- fit_with_restarts(nll, inits = c(5.5, log(2), qlogis(0.05), qlogis(0.05)))
+
+  mean_rating <- sum(counts * seq_len(m)) / sum(counts)
+  var_rating  <- sum(counts * (seq_len(m) - mean_rating)^2) / sum(counts)
+  sd_rating   <- sqrt(max(var_rating, eps))
+  log_sigma0  <- log(max(sd_rating, eps))
+
+  init_candidates <- list(
+    c(mean_rating,     log_sigma0, qlogis(0.05), qlogis(0.05)),
+    c(mean_rating + 2, log_sigma0, qlogis(0.05), qlogis(0.05)),  # probe beyond 1-10
+    c(mean_rating - 2, log_sigma0, qlogis(0.05), qlogis(0.05)),  # probe beyond 1-10
+    c(5.5,             log(2),     qlogis(0.05), qlogis(0.05))  # old default, kept as a fallback
+  )
+  candidate_fits <- init_candidates |>
+    map(\(inits) fit_with_restarts(nll, inits = inits)) |>
+    compact()
+  fit <- candidate_fits[[which.min(map_dbl(candidate_fits, "value"))]]
+
   sm <- softmax3(fit$par[3], fit$par[4])
   tibble(
     model = "MN", k = 4L,
@@ -361,7 +570,7 @@ fit_MN <- function(counts) {
 
 fit_all_models <- function(counts, tconst, n_votes) {
   fits <- bind_rows(
-    fit_M0(counts), fit_M1(counts), fit_M2(counts), fit_M3(counts), fit_MN(counts)
+    fit_M0(counts), fit_M1(counts), fit_M2(counts), fit_M3(counts), fit_MN(counts), fit_M4(counts)
   )
   fits |>
     mutate(
@@ -380,7 +589,38 @@ fit_all_models <- function(counts, tconst, n_votes) {
 ## 1, wave 2, fetch_missing()) since the last rehydrate -- this function
 ## deliberately doesn't do that for you, so a warehouse refresh is always a
 ## visible, separate step, not a side effect of fitting models.
-run_all_titles <- function() {
+## Every title's fit is completely independent of every other title's --
+## no shared state, nothing sequential about it -- so this is an
+## embarrassingly parallel loop, and by far the biggest lever available
+## for speed. Each title now runs ~33 optim() calls across the 5 models
+## (M1 and MN both went from 3 to 12 optim() calls each after the
+## multi-start initialisation fix -- see their own doc comments -- so this
+## got noticeably slower at the same time it got more correct; parallelising
+## across titles is the direct countermeasure to that added cost, not just
+## a generic speed-up).
+##
+## Uses `future`/`furrr` (`install.packages(c("future", "furrr"))` if not
+## already installed) rather than `parallel::mclapply()`, because mclapply
+## forks the process and is Unix/Mac-only -- it silently runs serially on
+## Windows. `future::multisession` spins up background R processes and
+## works cross-platform, and `future_pmap()` is close to a drop-in
+## replacement for the plain `pmap()` this used to be.
+##
+## Progress display: plain message()s from background workers don't
+## reliably stream into the console live under multisession -- they tend
+## to arrive batched once results come back, not real-time. `progressr`
+## (`install.packages("progressr")`) is specifically designed to signal
+## progress FROM inside a future and relay it live to the main session,
+## which plain message() doesn't guarantee -- so it replaces the earlier
+## per-title message() entirely here, rather than sitting alongside it.
+## Default handler is a plain text bar (`txtprogressbar`, no extra
+## dependency beyond progressr itself) -- swap the `handlers(...)` line
+## for `handlers("cli")` if you have the `cli` package and prefer its
+## nicer live-updating bar.
+library(furrr)
+library(progressr)
+
+run_all_titles <- function(workers = max(1, parallel::detectCores() - 1)) {
   histograms <- db_read_histograms()
 
   by_title <- histograms |>
@@ -390,13 +630,27 @@ run_all_titles <- function() {
     summarise(counts = list(vote_count), n_votes = sum(vote_count), .groups = "drop") |>
     filter(n_votes > 0)
 
-  results <- by_title |>
-    mutate(fit = pmap(list(counts, tconst, n_votes), \(counts, tconst, n_votes) {
-      message("Fitting ", tconst, " (n = ", n_votes, ") ...")
-      fit_all_models(counts, tconst, n_votes)
-    })) |>
-    pull(fit) |>
-    bind_rows()
+  plan(multisession, workers = workers)
+  message("Fitting ", nrow(by_title), " titles across ", workers, " worker processes ...")
+
+  handlers("txtprogressbar")
+
+  results <- with_progress({
+    p <- progressor(steps = nrow(by_title))
+    by_title |>
+      mutate(fit = future_pmap(
+        list(counts, tconst, n_votes),
+        \(counts, tconst, n_votes) {
+          p(sprintf("%s (%s votes)", tconst, scales::comma(n_votes)))
+          fit_all_models(counts, tconst, n_votes)
+        },
+        .options = furrr_options(seed = TRUE)
+      )) |>
+      pull(fit) |>
+      bind_rows()
+  })
+
+  plan(sequential)  # release the worker processes
 
   write_csv(
     results |> select(-params),
@@ -406,5 +660,18 @@ run_all_titles <- function() {
   results
 }
 
-# Uncomment once script 02 has fetched at least some histograms into the DB:
-fits <- run_all_titles()
+# Run this line yourself, deliberately, when you actually want to (re)fit
+# the full corpus -- e.g. after fetching more titles, or after a model
+# definition changes (as just happened for M1/MN/M4). Left commented out,
+# not live, because 03_fit_models.R gets sourced from several other
+# scripts purely for its function definitions (04_compare_models.R,
+# 05_visualise.R, 07_polarisation_metrics.R -- and 04 now sources 05 too,
+# which sources 03 again) -- an uncommented call here would silently
+# trigger a full, expensive corpus refit (now parallelised, but still real
+# CPU-hours) every time ANY of those scripts is merely sourced for its
+# functions, overwriting model_fits_full.rds as a side effect nobody asked
+# for in that moment.
+ 
+if (FALSE) {
+  fits <- run_all_titles()
+} 
