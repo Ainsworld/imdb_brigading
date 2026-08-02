@@ -689,4 +689,4 @@ fetch_missing <- function(min_delay = 1, max_delay = 2) {
   invisible(histograms)
 }
 
-# fetch_missing(min_delay = 0.5, max_delay = 1.5)
+fetch_missing(min_delay = 0.5, max_delay = 1.5)

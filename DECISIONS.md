@@ -1731,3 +1731,133 @@ relay progress from inside a future back to the main session in real
 time. Defaults to a plain `txtprogressbar` handler (no extra dependency
 beyond progressr itself); swap for `handlers("cli")` if the `cli` package
 is available and a nicer bar is wanted.
+
+## A real crash: unstable softmax, and four layers of defence
+
+The first full-corpus run with the parallelised, progress-tracked
+`run_all_titles()` crashed ~8% of the way through 5,043 titles: `missing
+value where TRUE/FALSE needed`, inside `fit_with_restarts()`'s own
+`fit$value < best$value` comparison.
+
+Root cause: `softmax3()`'s original implementation (`w <- c(1, exp(z1),
+exp(z10)); w <- w / sum(w)`) is textbook-unstable. BFGS's line search is
+unbounded -- nothing stops it trying `z1` or `z10` past ~710, where
+`exp()` overflows to `Inf`. `Inf / Inf` in R is `NaN`, not an error, so
+`optim()` returned a "successful" result with `$value = NaN` rather than
+throwing -- and `tryCatch()`'s error handler never engaged, because no R
+error was ever raised. One bad title took the whole parallel batch down
+with it, losing every title already computed (results are only written
+at the very end).
+
+Four independent layers of fix, in `03_fit_models.R`:
+
+1. `softmax3()` rewritten to the standard numerically-stable form
+   (subtract the max logit before exponentiating -- mathematically
+   identical, softmax is shift-invariant, but the largest shifted logit
+   is always exactly 0 so `exp()` can never overflow). Verified in Python
+   across extreme cases (z up to 900) -- always sums to exactly 1, never
+   NaN.
+2. `neg_loglik_multinom()` now returns `Inf` explicitly if `p` ever
+   contains a non-finite value, rather than letting `pmax()`/`log()`
+   silently propagate a NaN (`pmax(NaN, eps)` returns `NaN` in R, not
+   `eps` -- pmax/pmin propagate NaN by default).
+3. `fit_with_restarts()` now checks `is.finite(fit$value)` before
+   accepting a result as `best` -- the direct fix for the actual crash.
+4. `fit_all_models()` wraps each title's full model bundle in its own
+   `tryCatch`, so if a title somehow still fails every restart across
+   every model, it's logged and skipped (written to
+   `data/processed/failed_fits.txt`) rather than aborting the other
+   ~5,000 titles.
+
+## M4 respecification: from a data-reuse artefact to a genuinely fit location
+
+The first M4 (fixed mid-peak location, 1 df, initially 20%-then-10%-
+capped weight) won ~90% of titles on both AIC and BIC once actually run
+across the full corpus. Mark's own reaction, correctly sceptical rather
+than pleased: "I'm surprised to see how often the 'average score'
+inflation is big... I'm minded to run it again with a lower constraint on
+the size... though this is starting to feel arbitrary."
+
+**Diagnosis.** Shrinking the cap wouldn't have fixed anything -- it would
+only shrink the artefact, not remove it, because the actual problem isn't
+the SIZE of the allowance, it's WHERE the location came from. M2's
+`pi1`/`pi10` sit at fixed, theory-motivated locations (rating 1 and 10)
+that are the same for every title, independent of that title's own data
+-- that's what makes an M0->M2 LRT valid. The first M4's mid-peak
+location was the histogram's OWN observed mean, computed from the exact
+same votes the likelihood was being fit to. A 4-parameter Beta-Binomial
+core can't simultaneously match the tails, the boundary behaviour, AND
+the exact central concentration of a real (never perfectly
+Beta-Binomial-shaped) histogram -- so a free mass placed exactly where
+the data's own centre of gravity already sits will relax that tension for
+almost ANY real dataset, regardless of whether any psychological
+mechanism is real. Structurally closer to fitting a regression spline
+knot at the sample mean of x (which reduces residual error almost every
+time, including under a true null) than to an independent hypothesis
+test. The closest named result in the statistics literature is
+Freedman's paradox (Freedman, 1983, "A note on screening regression
+equations," *The American Statistician* 37(2), 152-155): reusing the same
+data to both select a model feature and test its significance inflates
+apparent significance even when the true relationship is null. Not a
+perfect match to this exact setup (that paper is about variable screening
+via t-statistics, not fixed mixture-component placement), but the
+underlying mechanism -- data reuse -- is the same one doing the damage
+here.
+
+**Confirmed, not just theorised**: `median(piA) = 0.147`, `31%` of titles
+had `piA` above 0.19 -- i.e. pressed right up against the (then) 20% cap,
+before it was lowered to 10%. An unconstrained appetite for the
+flexibility, not a bounded, title-specific effect.
+
+**Respecification (Mark's own design)**: the mid-peak's location is now a
+genuinely FIT parameter (`mid_peak_loc`), initialised at the observed
+mean (a starting guess, not a constraint) rather than fixed there. It
+correctly costs 2 degrees of freedom over M2 now (location + weight),
+not 1 -- `k = 6L`. `piM` (renamed from `piA`) stays capped at 10% of
+votes via the same scaled-logistic transform, "for now" -- Mark's own
+words; revisiting that cap is a live, separate question, not resolved by
+this respecification. `mid_peak_loc` is mapped through `1 + 9*plogis(.)`
+to keep it inside the valid (1, 10) range `mid_peak_pmf()`'s
+nearest-integer split needs -- a numerical-validity requirement, not a
+hypothesis-driven restriction; the underlying optimiser parameter is
+otherwise free ("its value can be anything," per Mark). M2 is still
+exactly M4's `piM = 0` special case for any location, so M2 -> M4 remains
+genuinely nested -- now a 2-df likelihood-ratio test rather than 1-df.
+
+Two remaining, deliberately NOT resolved by this fix:
+
+- The 10% cap on `piM` is still a modelling choice, not derived from the
+  data -- Mark flagged this as still feeling somewhat arbitrary, and
+  intends to treat this as an open question for the write-up rather than
+  pretend it's settled.
+- A significant M2->M4 result under the respecified model shows the
+  mid-peak term earns its 2 degrees of freedom; it does NOT by itself
+  distinguish "real anchoring" from "some titles just have a genuinely
+  tighter true consensus" (any unimodal distribution's mode sits near its
+  own mean regardless of mechanism). Mark's own proposed discriminating
+  test -- conflicting-direction titles, where the fitted mid-peak location
+  should land somewhere different from the core's own centre if
+  anchoring is real -- still applies to the respecified model and is
+  still unbuilt, pending a fresh corpus run.
+
+**core_mean redefinition, and the switch from M2 to M4 as the metrics
+basis.** Per Mark's explicit instruction, `07_polarisation_metrics.R`
+("the logic is always just removal of the polarised scores rather than
+anything else") now computes `core_mean` from the Beta-Binomial core PLUS
+the mid-peak component COMBINED, with only `pi1`/`pi10` (the boundary
+spikes) excluded -- the mid-peak is treated as part of the honest
+consensus, not contamination, since (unlike the boundary values 1/10,
+fixed at the scale's hard edges for reasons independent of any title)
+there's no a priori reason to call it polarisation. This required
+switching the whole metrics pipeline's basis from M2 to M4 (`05
+polarisation_summary_line()` updated to match) -- M2 has no mid-peak
+component to fold in, so the new core_mean logic only makes sense against
+M4. `core_dispersion` deliberately still describes the Beta-Binomial
+family's OWN rho, not the combined core-plus-mid-peak mixture -- a
+judgement call (there's no equally clean closed form for the combined
+shape's own dispersion), flagged in the code but not something Mark
+explicitly specified either way.
+
+All of this needs a fresh `run_all_titles()` before any current numbers,
+CSVs, or plots reflect it -- the ~90%-win-rate run predates the
+respecification entirely.

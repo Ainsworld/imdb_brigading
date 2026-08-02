@@ -17,20 +17,24 @@
 ##      that, given the same boundary-spike mechanism, a censored Normal
 ##      fits the smooth middle of the histogram better than a
 ##      Beta-Binomial does for that title -- see the MN-vs-M2 count below.
-##      Also includes M4 (see 03_fit_models.R) -- M2 plus a third, FIXED-
-##      location inflation term at the histogram's own observed mean,
-##      testing Mark's anchoring hypothesis with exactly one extra degree
-##      of freedom.
+##      Also includes M4 (see 03_fit_models.R) -- M2 plus a third,
+##      "mid-peak" inflation location. Respecified after the first draft
+##      (fixed at the observed mean, costing only 1 df) won ~90% of
+##      titles -- too good to be real, and traced to smuggling in a free
+##      look at the data (see DECISIONS.md). The location is now a
+##      genuinely FIT parameter (initialised at, not fixed at, the
+##      observed mean), correctly costing 2 degrees of freedom.
 ##   2. Nested likelihood-ratio tests. M0/M2/M3 are nested (M0 subset of M2
 ##      with pi1=pi10=0, subset of M3 with c1_1=c1_10=0), and M4 is ALSO
-##      nested over M2 specifically (M2 is exactly M4's piA=0 case) --
-##      LRT tells you, per title, whether the extra flexibility is buying
-##      a statistically real improvement in fit rather than just chasing
-##      noise in a 10-cell multinomial. MN is deliberately EXCLUDED from
-##      this section -- it's not nested in the M0/M2/M3/M4 chain at all
-##      (different parametric family entirely), so a likelihood-ratio test
-##      against it wouldn't have a valid null distribution. AIC/BIC
-##      (section 1) is the only valid way to compare MN against the others.
+##      nested over M2 specifically (M2 is exactly M4's piM=0 case, for
+##      ANY location) -- LRT tells you, per title, whether the extra
+##      flexibility is buying a statistically real improvement in fit
+##      rather than just chasing noise in a 10-cell multinomial. MN is
+##      deliberately EXCLUDED from this section -- it's not nested in the
+##      M0/M2/M3/M4 chain at all (different parametric family entirely),
+##      so a likelihood-ratio test against it wouldn't have a valid null
+##      distribution. AIC/BIC (section 1) is the only valid way to compare
+##      MN against the others.
 ##   3. Fitted-vs-actual histogram overlays for a stratified subsample --
 ##      the graphical/posterior-predictive check that should override (1)
 ##      and (2) if a model wins on paper but visibly misses the shape.
@@ -117,11 +121,12 @@ delta_aic <- fits |>
 # M2 -> M3 adds 2 df (c1_1, c1_10 freed from zero) -- note M3 has MORE total
 # params (6) than M2 (4), but M2 is recovered from M3 by fixing c1_1=c1_10=0,
 # so the LRT direction is M2 (restricted) vs M3 (full), 2 df.
-# M2 -> M4 adds 1 df (piA freed from zero -- the anchor location itself is
-# fixed/data-derived, not fitted, so it never counts as a parameter). This
-# is the direct test of Mark's own question: does the anchoring component
-# earn its single extra degree of freedom, or is it chasing noise the way
-# M3's extra 2 df mostly didn't?
+# M2 -> M4 adds 2 df (piM AND mid_peak_loc both freed from M2's implicit
+# piM=0 -- the location is now genuinely fit, not fixed/data-derived, so
+# unlike the first draft it DOES count as a parameter). This is the direct
+# test of Mark's own question: does the mid-peak component earn its 2
+# extra degrees of freedom, or is it chasing noise the way M3's extra 2
+# df mostly didn't?
 
 lrt_table <- fits |>
   select(tconst, model, loglik) |>
@@ -132,7 +137,7 @@ lrt_table <- fits |>
     lr_stat_M2_M3 = 2 * (M3 - M2),
     p_M2_M3       = pchisq(lr_stat_M2_M3, df = 2, lower.tail = FALSE),
     lr_stat_M2_M4 = 2 * (M4 - M2),
-    p_M2_M4       = pchisq(lr_stat_M2_M4, df = 1, lower.tail = FALSE)
+    p_M2_M4       = pchisq(lr_stat_M2_M4, df = 2, lower.tail = FALSE)
   )
 
 message(
@@ -144,7 +149,7 @@ message(
   sum(lrt_table$p_M2_M3 < 0.05, na.rm = TRUE), " / ", nrow(lrt_table)
 )
 message(
-  "Titles where M4 (anchoring) beats M2 at p < .05: ",
+  "Titles where M4 (mid-peak) beats M2 at p < .05: ",
   sum(lrt_table$p_M2_M4 < 0.05, na.rm = TRUE), " / ", nrow(lrt_table)
 )
 
@@ -156,18 +161,19 @@ write_csv(lrt_table, "data/processed/lrt_results.csv")
 # visual sanity check spanning the full time range
 example_tconsts <- titles |>
   #group_by(year_bin) |> slice_max(numVotes, n = 2, with_ties = FALSE) |> ungroup() |>
-  slice_sample(n = 20) |>
+  slice_sample(n = 30) |>
   pull(tconst)
 
 histograms_raw <- db_read_histograms() |>
   complete(tconst, rating = 1:10, fill = list(vote_count = 0))
 
-## M0/M1/M2/MN/M4, not M3 -- M2 is the model the bake-off actually favours
-## and the one 07_polarisation_metrics.R's communicable summary is built
-## from (see 03_fit_models.R's header on the M3 pivot); MN is the
-## Normal-core alternative; M4 is the new anchoring-component model.
-## M1 added back in per Mark's direct request, after seeing it fixed and
-## taking a bigger win share than the broken version implied.
+## M0/M1/M2/MN/M4, not M3 -- MN is the Normal-core alternative; M4 is the
+## mid-peak model (now respecified with a fit, not fixed, location -- see
+## 03_fit_models.R's header). 07_polarisation_metrics.R's communicable
+## summary is now built from M4 (see its own header), superseding the
+## earlier M2 basis. M1 added back in per Mark's direct request, after
+## seeing it fixed and taking a bigger win share than the broken version
+## implied.
 plot_data <- fits |>
   filter(tconst %in% example_tconsts, model %in% c("M0", "M1", "M2", "MN", "M4")) |>
   rowwise() |>
@@ -193,7 +199,7 @@ ggplot(plot_data, aes(x = rating)) +
   scale_x_continuous(breaks = 1:10) +
   scale_colour_manual(values = model_colours) +
   labs(
-    title = "Observed vote histograms vs. M0 (smooth-only), M1 (CUB), M2 (+ extra votes), MN (Normal core), M4 (+ anchoring)",
+    title = "Observed vote histograms vs. M0 (smooth-only), M1 (CUB), M2 (+ extra votes), MN (Normal core), M4 (+ mid-peak)",
     x = "Rating", y = "Proportion of votes", colour = "Model"
   ) +
   theme_minimal()
@@ -230,7 +236,9 @@ plot_data_core <- fits |>
 
 plot_data_combined <- bind_rows(plot_data |> mutate(curve = "full fit"), plot_data_core)
 
-ggplot(plot_data_combined, aes(x = rating)) +
+plot_data_combined |> 
+  filter(model %in% c('M2', 'M4')) |> 
+  ggplot(aes(x = rating)) +
   geom_col(aes(y = observed_prop), position = "identity", fill = "grey80") +
   geom_line(aes(y = fitted, colour = model, linetype = curve,
                 group = interaction(model, curve)), linewidth = 1, alpha = 0.7) +
@@ -238,7 +246,7 @@ ggplot(plot_data_combined, aes(x = rating)) +
   scale_x_continuous(breaks = 1:10) +
   scale_colour_manual(values = model_colours) +
   scale_linetype_manual(values = c(
-    "full fit" = "solid", "core only (no extra 1s/10s)" = "dashed"
+    "full fit" = "solid", "core only (no extra 1s/10s)" = 11
   )) +
   labs(
     title = "Full fit (solid) vs. each model's own core shape with all inflation stripped out (dashed, M2/MN/M4 only)",

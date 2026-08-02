@@ -100,36 +100,61 @@
 ##         family, not nested with Beta-Binomial), so AIC/BIC
 ##         (04_compare_models.R) remains the only valid comparison.
 ##
-##   M4 -- M2 plus a THIRD inflation location, testing Mark's anchoring
-##         hypothesis: watching the core-only overlay plot (fitted_core_probs()),
-##         some titles (8 1/2 Weeks, The House of Black and White, ...) show
-##         a modal spike neither M2's Beta-Binomial nor MN's censored Normal
-##         core ever quite reaches -- MN gets closer some of the time but
-##         "never makes it," because its core still has to fit the WHOLE
-##         shape, which generally does look Beta-Binomial-like. Mark's
-##         hypothesis: that residual spike sits at whatever plain average
-##         IMDb actually displays (an anchoring effect -- see the literature
-##         discussion earlier in this project's history), not at the fixed
-##         boundary values 1/10 that M2's pi1/pi10 already cover.
+##   M4 -- M2 plus a THIRD, "mid-peak" inflation location, testing Mark's
+##         anchoring hypothesis: watching the core-only overlay plot
+##         (fitted_core_probs()), some titles (8 1/2 Weeks, The House of
+##         Black and White, ...) show a modal spike neither M2's
+##         Beta-Binomial nor MN's censored Normal core ever quite reaches
+##         -- MN gets closer some of the time but "never makes it,"
+##         because its core still has to fit the WHOLE shape, which
+##         generally does look Beta-Binomial-like.
 ##
-##         Deliberately NOT a free location parameter, precisely to keep
-##         this to one extra degree of freedom rather than two: the anchor
-##         location is the histogram's OWN observed vote-weighted mean
-##         (exactly what IMDb would display), computed once directly from
-##         the data (see anchor_pmf_from_mean()) and held FIXED during
-##         fitting, split between its two nearest integer ratings in
-##         proportion to distance (mean 7.8 -> 0.8 weight on rating 8, 0.2
-##         on rating 7 -- Mark's own example). The ONLY new free parameter
-##         is piA, how much vote-weight that anchor spike gets, bounded to
-##         at most 10% of votes (Mark's constraint, chosen to keep this a
-##         plausible "some people" story rather than letting it swallow
-##         the whole distribution) via a scaled logistic transform.
+##         FIRST DRAFT (superseded, see DECISIONS.md for the full story):
+##         the mid-peak's location was FIXED at the histogram's own
+##         observed mean, held out of the likelihood entirely, so it only
+##         cost 1 extra degree of freedom (the weight, piA) rather than 2.
+##         That turned out to be a real mistake, not a shortcut: fixing
+##         the location to a statistic computed from the SAME data being
+##         fit smuggles in a free look at the data at zero DF cost --
+##         closer to fitting a regression knot at the sample mean than to
+##         a genuine, independently-motivated hypothesis test. It won on
+##         AIC for ~90% of titles, which Mark correctly read as too good
+##         to be a real, sparse psychological effect rather than an
+##         artefact of the reverse-engineered location.
 ##
-##         M2 is exactly the piA = 0 special case of M4 -- genuinely
-##         nested, unlike MN -- so M2 -> M4 gets a proper 1-df
-##         likelihood-ratio test in 04_compare_models.R, directly answering
-##         Mark's own question: does this extra degree of freedom earn its
-##         keep, or is it chasing noise the way M3's did?
+##         CURRENT DESIGN: the mid-peak's location is now a genuinely FIT
+##         parameter (`mid_peak_loc`) -- initialised at the histogram's own
+##         observed mean (a reasonable starting guess, nothing more), not
+##         fixed there. It correctly costs 2 degrees of freedom over M2
+##         (location + weight), not 1. `piM`, the mid-peak's vote-weight,
+##         stays capped at M4_MID_PEAK_MAX (10%, Mark's continued
+##         constraint "for now") via the same scaled-logistic transform as
+##         before, carved off first, with the remaining budget split
+##         between {no inflation, extra 1s, extra 10s} via the same
+##         softmax3() M2 uses. `mid_peak_loc` is constrained to (1, 10) via
+##         a logistic transform too -- purely a numerical-validity
+##         requirement (mid_peak_pmf() splits weight between the two
+##         nearest INTEGER ratings, which only makes sense on-scale), not a
+##         hypothesis-driven restriction; the underlying optimiser
+##         parameter is otherwise free, matching Mark's own framing ("its
+##         value can be anything").
+##
+##         M2 is still exactly the piM = 0 special case of M4 (true for
+##         ANY mid_peak_loc, since piM = 0 zeroes out its whole
+##         contribution) -- so M2 -> M4 is still a genuinely nested,
+##         proper likelihood-ratio test in 04_compare_models.R, now 2 df
+##         rather than 1, directly answering Mark's own question: does
+##         this extra flexibility earn its keep, or is it chasing noise
+##         the way M3's did?
+##
+##         Per Mark's explicit instruction, `07_polarisation_metrics.R`'s
+##         `core_mean` is now built from M4 (not M2), defined as the
+##         Beta-Binomial core PLUS the mid-peak component combined -- the
+##         logic being that "removal" should only ever mean removing the
+##         boundary-polarised votes (pi1/pi10), not the mid-peak, which
+##         Mark treats as a real (if mechanistically uncertain) feature of
+##         the honest consensus rather than contamination. See 07's own
+##         header for the full reasoning.
 
 library(tidyverse)
 library(extraDistr)  # dbbinom()
@@ -198,19 +223,20 @@ softmax3 <- function(z1, z10) {
   list(p_none = w[1], pi1 = w[2], pi10 = w[3])
 }
 
-## Point-mass pmf for M4's "anchoring" component: all its weight split
-## between the two integer ratings nearest `anchor_mean` (the histogram's
-## own observed, vote-weighted average -- i.e. IMDb's own displayed
-## average), in proportion to distance -- e.g. mean 7.8 puts 0.8 on rating
-## 8 and 0.2 on rating 7. `anchor_mean` is a FIXED, data-derived location,
-## never fit -- see fit_M4()'s doc comment for why that matters (keeps
-## this a 1-df extension of M2, not a 2-df one). Guards the edge case
-## where anchor_mean lands exactly on an integer (frac = 0, floor_r ==
-## ceil_r after the min() clamp at the top of the scale) by accumulating
-## into the same cell rather than overwriting.
-anchor_pmf_from_mean <- function(anchor_mean) {
-  floor_r <- floor(anchor_mean)
-  frac    <- anchor_mean - floor_r
+## Point-mass pmf for M4's mid-peak inflation component: all its weight
+## split between the two integer ratings nearest `loc`, in proportion to
+## distance -- e.g. loc 7.8 puts 0.8 on rating 8 and 0.2 on rating 7.
+## `loc` is now a genuinely FIT parameter (see fit_M4()) initialised at,
+## not fixed at, the histogram's own observed mean -- this function
+## itself is agnostic to that; it just needs any location on the 1-10
+## scale. Guards the edge case where `loc` lands exactly on (or, via
+## floating-point rounding of an extreme logistic-transform input,
+## effectively at) the top of the scale (frac = 0, floor_r == ceil_r
+## after the min() clamp) by accumulating into the same cell rather than
+## overwriting.
+mid_peak_pmf <- function(loc) {
+  floor_r <- floor(loc)
+  frac    <- loc - floor_r
   ceil_r  <- min(floor_r + 1, m)
   pmf <- rep(0, m)
   pmf[floor_r] <- pmf[floor_r] + (1 - frac)
@@ -248,9 +274,9 @@ fitted_probs <- function(model, params) {
     },
     M4 = {
       f <- bb_pmf(params$a, params$b)
-      p_none <- 1 - params$pi1 - params$pi10 - params$piA
+      p_none <- 1 - params$pi1 - params$pi10 - params$piM
       p_none * f + params$pi1 * e1 + params$pi10 * e10 +
-        params$piA * anchor_pmf_from_mean(params$anchor_mean)
+        params$piM * mid_peak_pmf(params$mid_peak_loc)
     }
   )
 }
@@ -270,6 +296,16 @@ fitted_probs <- function(model, params) {
 #' visual effect should be a simple divergence at the 1 + 10 points," not
 #' a gap running the whole width of the plot. For M0/M1 (no inflation
 #' term at all, p_none = 1 implicitly) this is identical to fitted_probs().
+#'
+#' NOTE for M4 specifically: this strips OUT the mid-peak term too (pi1,
+#' pi10, AND piM all removed), unlike `core_mean` in
+#' `07_polarisation_metrics.R`, which now deliberately KEEPS the mid-peak
+#' as part of "core." These are different questions on purpose -- this
+#' function asks "how much is the naked Beta-Binomial/Normal family
+#' leaning on ANY inflation to fit the data" (the diagnostic this plot was
+#' built for); `core_mean` asks "where does the honest, non-boundary-
+#' polarised consensus sit" (a reporting question, per Mark's own framing
+#' that only the 1s/10s should count as removed).
 fitted_core_probs <- function(model, params) {
   switch(model,
     M0 = bb_pmf(params$a, params$b),
@@ -277,7 +313,7 @@ fitted_core_probs <- function(model, params) {
     M2 = (1 - params$pi1 - params$pi10) * bb_pmf(params$a, params$b),
     M3 = (1 - params$pi1 - params$pi10) * bb_pmf(params$a, params$b),
     MN = (1 - params$pi1 - params$pi10) * gaussian_pmf(params$mu, params$sigma),
-    M4 = (1 - params$pi1 - params$pi10 - params$piA) * bb_pmf(params$a, params$b)
+    M4 = (1 - params$pi1 - params$pi10 - params$piM) * bb_pmf(params$a, params$b)
   )
 }
 
@@ -466,64 +502,83 @@ fit_M3 <- function(counts) {
   )
 }
 
-#' M2 plus Mark's "anchoring" component -- see the header comment for the
-#' full motivation. `anchor_mean` is computed ONCE directly from the raw
-#' data (never fit -- see anchor_pmf_from_mean()'s own comment for why
-#' that's what keeps this a 1-df extension of M2 rather than a 2-df one).
-#' The only new free parameter is `piA`, mapped through a scaled logistic
-#' (`0.1 * plogis(.)`) so it can never exceed Mark's 10%-of-votes cap
-#' regardless of what the optimiser does with it. `piA` is carved off
-#' FIRST, and the remaining budget (`1 - piA`) is split between {no
-#' inflation, extra 1s, extra 10s} via the exact same softmax3() M2 uses
-#' -- so pi1 + pi10 + piA + p_none always sums to exactly 1, for any
-#' parameter values, with no risk of a negative p_none.
+#' M2 plus Mark's "mid-peak" component -- see the header comment for the
+#' full motivation, including why this is a respecification of an earlier,
+#' fixed-location draft that turned out to smuggle in a free look at the
+#' data (see DECISIONS.md).
 #'
-#' M2 is exactly the piA = 0 special case of this (softmax3's own split
-#' of the remaining 1-0=1 budget is identical to M2's), so this is
-#' genuinely nested over M2 -- a valid 1-df likelihood-ratio test,
-#' unlike MN -- see 04_compare_models.R.
+#' `mid_peak_loc` (par[6]) is now a genuinely FIT parameter -- initialised
+#' at the histogram's own observed mean (`loc_init` below), not fixed
+#' there. Mapped through `1 + 9*plogis(.)` so it always lands strictly
+#' inside (1, 10), a numerical-validity requirement for mid_peak_pmf()'s
+#' nearest-integer split, not a hypothesis-driven restriction -- the
+#' underlying optimiser parameter itself is unconstrained. `piM` (par[5]),
+#' the mid-peak's vote-weight, is still mapped through a scaled logistic
+#' (`M4_MID_PEAK_MAX * plogis(.)`) so it can never exceed Mark's
+#' continued 10%-of-votes cap regardless of what the optimiser does with
+#' it. `piM` is carved off FIRST, and the remaining budget (`1 - piM`) is
+#' split between {no inflation, extra 1s, extra 10s} via the exact same
+#' softmax3() M2 uses -- so pi1 + pi10 + piM + p_none always sums to
+#' exactly 1, for any parameter values, with no risk of a negative p_none.
 #'
-#' Same multi-start robustness practice as M1/MN's fixes, applied here
-#' pre-emptively rather than waiting to catch a degenerate fit visually:
-#' three starting values for piA (roughly 5%, 50%, 95% of the 10% cap)
-#' crossed with the same a/b/z1/z10 start M2 uses, rather than a single
-#' fixed start -- mixture-weight parameters are exactly the kind of thing
-#' that collapses to a corner (piA -> 0 or piA -> cap) under a badly-placed
-#' single start.
+#' M2 is still exactly the piM = 0 special case of this (true for ANY
+#' mid_peak_loc, since piM = 0 zeroes out its whole contribution
+#' regardless of location) -- so this is still genuinely nested over M2,
+#' now a valid 2-df likelihood-ratio test (location + weight), unlike MN
+#' -- see 04_compare_models.R.
+#'
+#' Same multi-start robustness practice as M1/MN's fixes: three starting
+#' values for piM (roughly 0.5%, 5%, 9.5% of the 10% cap), all sharing the
+#' SAME location start (the observed mean, per Mark's explicit choice --
+#' not varied, unlike piM), rather than a single fixed start for piM --
+#' mixture-weight parameters are exactly the kind of thing that collapses
+#' to a corner (piM -> 0 or piM -> cap) under a badly-placed single start.
+#' `loc_init`'s fraction is clamped away from exactly 0/1 before the
+#' logit transform, guarding a real edge case this project has already
+#' seen (near-unanimous titles like Felina, almost all votes at one
+#' boundary) where the raw observed mean sits right at the scale's edge
+#' and qlogis() would otherwise return +-Inf.
+
+M4_MID_PEAK_MAX <- 0.1
+
 fit_M4 <- function(counts) {
-  anchor_mean <- sum(counts * seq_len(m)) / sum(counts)
-  anchor_pmf  <- anchor_pmf_from_mean(anchor_mean)
+  mean_rating <- sum(counts * seq_len(m)) / sum(counts)
+  loc_init_frac <- pmin(pmax((mean_rating - 1) / 9, eps), 1 - eps)
+  loc_init <- qlogis(loc_init_frac)
 
   nll <- function(par) {
-    a <- exp(par[1]); b <- exp(par[2])
-    piA <- 0.1 * plogis(par[5])
+    a   <- exp(par[1]); b <- exp(par[2])
+    piM <- M4_MID_PEAK_MAX * plogis(par[5])
+    loc <- 1 + 9 * plogis(par[6])
     sm  <- softmax3(par[3], par[4])
-    remaining <- 1 - piA
+    remaining <- 1 - piM
     f <- bb_pmf(a, b)
-    p <- remaining * (sm$p_none * f + sm$pi1 * e1 + sm$pi10 * e10) + piA * anchor_pmf
+    p <- remaining * (sm$p_none * f + sm$pi1 * e1 + sm$pi10 * e10) +
+      piM * mid_peak_pmf(loc)
     neg_loglik_multinom(counts, p)
   }
 
   init_candidates <- list(
-    c(log(2), log(2), qlogis(0.05), qlogis(0.05), qlogis(0.05)),  # piA ~ 1% of votes
-    c(log(2), log(2), qlogis(0.05), qlogis(0.05), qlogis(0.50)),  # piA ~ 10% of votes
-    c(log(2), log(2), qlogis(0.05), qlogis(0.05), qlogis(0.95))   # piA ~ 19% of votes
+    c(log(2), log(2), qlogis(0.05), qlogis(0.05), qlogis(0.05), loc_init),  # piM ~ 0.5% of votes
+    c(log(2), log(2), qlogis(0.05), qlogis(0.05), qlogis(0.50), loc_init),  # piM ~ 5% of votes
+    c(log(2), log(2), qlogis(0.05), qlogis(0.05), qlogis(0.95), loc_init)   # piM ~ 9.5% of votes
   )
   candidate_fits <- init_candidates |>
     map(\(inits) fit_with_restarts(nll, inits = inits)) |>
     compact()
   fit <- candidate_fits[[which.min(map_dbl(candidate_fits, "value"))]]
 
-  piA <- 0.2 * plogis(fit$par[5])
+  piM <- M4_MID_PEAK_MAX * plogis(fit$par[5])
+  loc <- 1 + 9 * plogis(fit$par[6])
   sm  <- softmax3(fit$par[3], fit$par[4])
-  remaining <- 1 - piA
+  remaining <- 1 - piM
   tibble(
-    model = "M4", k = 5L,
+    model = "M4", k = 6L,
     loglik = -fit$value, converged = fit$convergence == 0,
     params = list(list(
       a = exp(fit$par[1]), b = exp(fit$par[2]),
-      pi1 = remaining * sm$pi1, pi10 = remaining * sm$pi10, piA = piA,
-      anchor_mean = anchor_mean
+      pi1 = remaining * sm$pi1, pi10 = remaining * sm$pi10,
+      piM = piM, mid_peak_loc = loc
     ))
   )
 }

@@ -120,22 +120,28 @@ title_param_table <- function(tconst, fits) {
     select(model, loglik, aic, bic, converged, params_str)
 }
 
-#' One-line, plain-language summary of a title's M2 fit, using the four
+#' One-line, plain-language summary of a title's M4 fit, using the four
 #' communicable metrics from 07_polarisation_metrics.R (core_mean,
-#' polarised_mean, polarisation, core_dispersion) rather than raw a/b/pi1/
-#' pi10 -- meant to sit in plot_title_fit()'s subtitle or a Shiny sidebar,
-#' where "a=12.4, b=3.1, pi1=0.02, pi10=0.04" tells a viewer nothing.
+#' polarised_mean, polarisation, core_dispersion) rather than raw
+#' a/b/pi1/pi10/piM -- meant to sit in plot_title_fit()'s subtitle or a
+#' Shiny sidebar, where the raw numbers tell a viewer nothing. Updated
+#' from M2 to M4 alongside 07_polarisation_metrics.R's own pivot -- see
+#' that file's header for why core_mean now folds in the mid-peak
+#' component and only pi1/pi10 count as "polarised."
 #'
-#' Returns NA_character_ (not an error) if there's no M2 fit for this
+#' Returns NA_character_ (not an error) if there's no M4 fit for this
 #' tconst, so callers can splice it into a subtitle without an extra guard.
 polarisation_summary_line <- function(tconst, fits, floor = 0.01) {
-  m2 <- fits |> filter(tconst == .env$tconst, model == "M2")
-  if (nrow(m2) == 0) return(NA_character_)
+  m4 <- fits |> filter(tconst == .env$tconst, model == "M4")
+  if (nrow(m4) == 0) return(NA_character_)
 
-  a <- m2$params[[1]]$a; b <- m2$params[[1]]$b
-  pi1 <- m2$params[[1]]$pi1; pi10 <- m2$params[[1]]$pi10
+  a <- m4$params[[1]]$a; b <- m4$params[[1]]$b
+  pi1 <- m4$params[[1]]$pi1; pi10 <- m4$params[[1]]$pi10
+  piM <- m4$params[[1]]$piM; mid_peak_loc <- m4$params[[1]]$mid_peak_loc
 
-  core_mean       <- 1 + 9 * a / (a + b)
+  core_mean <- core_mean_from_pmf(
+    (1 - pi1 - pi10 - piM) * bb_pmf(a, b) + piM * mid_peak_pmf(mid_peak_loc)
+  )
   polarisation    <- pi1 + pi10
   core_dispersion <- 1 / (a + b + 1)
   polarised_mean  <- if (polarisation > floor) (pi1 * 1 + pi10 * 10) / polarisation else NA_real_
