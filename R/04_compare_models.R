@@ -69,6 +69,7 @@ titles <- db_read_titles()
 
 best_by <- function(fits, criterion) {
   fits |>
+    filter(!model %in% c('M4')) |> 
     group_by(tconst) |>
     slice_min(order_by = .data[[criterion]], n = 1, with_ties = FALSE) |>
     ungroup() |>
@@ -263,16 +264,16 @@ plot_data_core <- fits |>
 plot_data_combined <- bind_rows(plot_data |> mutate(curve = "full fit"), plot_data_core)
 
 plot_data_combined |>
-  filter(model %in% c('M2', 'M4', 'M5')) |>
+  filter(model %in% c('M2', 'M5')) |>
   ggplot(aes(x = rating)) +
-  geom_col(aes(y = observed_prop), position = "identity", fill = "grey80") +
+  geom_col(aes(y = observed_prop), position = "identity", fill = "grey85") +
   geom_line(aes(y = fitted, colour = model, linetype = curve,
-                group = interaction(model, curve)), linewidth = 1, alpha = 0.7) +
+                group = interaction(model, curve)), linewidth = 1.5, alpha = 0.7) +
   facet_wrap(~ paste0(primaryTitle, " (", startYear, ")"), scales = "free_y") +
   scale_x_continuous(breaks = 1:10) +
   scale_colour_manual(values = model_colours) +
   scale_linetype_manual(values = c(
-    "full fit" = "solid", "core only (no extra 1s/10s)" = 11
+    "full fit" = "solid", "core only" = 11
   )) +
   labs(
     title = "Full fit (solid) vs. each model's own core shape with all inflation stripped out (dashed, M2/M4/M5)",
