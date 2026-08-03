@@ -160,6 +160,19 @@ One line worth keeping as the article's own summary of its argument:
 "The IMDb user score is not wrong - we're just using it wrong."
 (Follows, 2026)
 
+**Tassi, P. (2026). "A Knight of the Seven Kingdoms and Breaking Bad's
+IMDb Score War Is Escalating." *Forbes*, 21 Feb 2026.**
+<https://www.forbes.com/sites/paultassi/2026/02/21/a-knight-of-the-seven-kingdoms-and-breaking-bads-imdb-score-war-is-escalating/>
+Linked from the Follows piece above, not independently found -- but
+worth keeping as its own entry since it's a live, concrete, real-time
+instance of exactly the phenomenon this whole project models rather than
+a retrospective analysis: fans of a new episode pushing it toward an
+existing high-water-mark episode with coordinated 10-star votes, and
+fans of the incumbent countering with 1-star votes to defend it. A
+useful, dated example to point to if the write-up wants a fresh,
+concrete illustration of "collision voting" in progress rather than only
+historical/aggregate cases like Shawshank or Queen Cleopatra above.
+
 ---
 
 ## 4. How this connects back to this project's own open questions
