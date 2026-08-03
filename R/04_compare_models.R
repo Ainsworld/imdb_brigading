@@ -24,17 +24,26 @@
 ##      look at the data (see DECISIONS.md). The location is now a
 ##      genuinely FIT parameter (initialised at, not fixed at, the
 ##      observed mean), correctly costing 2 degrees of freedom.
+##      Also includes M5 (see 03_fit_models.R) -- M2 with its
+##      Beta-Binomial core tempered by a power exponent gamma (gamma=1
+##      recovers M2 exactly), Mark's alternative to M4 that adds sharpness
+##      without a relocatable free mass -- the direct test of whether
+##      "M2's peak just isn't tall enough" (which tempering CAN fix) is a
+##      fair description of most titles' residual, versus "the peak sits
+##      somewhere M2's own (a,b) wouldn't put it" (which only M4's free
+##      location can fix).
 ##   2. Nested likelihood-ratio tests. M0/M2/M3 are nested (M0 subset of M2
-##      with pi1=pi10=0, subset of M3 with c1_1=c1_10=0), and M4 is ALSO
-##      nested over M2 specifically (M2 is exactly M4's piM=0 case, for
-##      ANY location) -- LRT tells you, per title, whether the extra
-##      flexibility is buying a statistically real improvement in fit
-##      rather than just chasing noise in a 10-cell multinomial. MN is
-##      deliberately EXCLUDED from this section -- it's not nested in the
-##      M0/M2/M3/M4 chain at all (different parametric family entirely),
-##      so a likelihood-ratio test against it wouldn't have a valid null
-##      distribution. AIC/BIC (section 1) is the only valid way to compare
-##      MN against the others.
+##      with pi1=pi10=0, subset of M3 with c1_1=c1_10=0), M4 is ALSO nested
+##      over M2 specifically (M2 is exactly M4's piM=0 case, for ANY
+##      location), and M5 is ALSO nested over M2 (M2 is exactly M5's
+##      gamma=1 case, for ANY a, b) -- LRT tells you, per title, whether
+##      the extra flexibility is buying a statistically real improvement
+##      in fit rather than just chasing noise in a 10-cell multinomial. MN
+##      is deliberately EXCLUDED from this section -- it's not nested in
+##      the M0/M2/M3/M4/M5 chain at all (different parametric family
+##      entirely), so a likelihood-ratio test against it wouldn't have a
+##      valid null distribution. AIC/BIC (section 1) is the only valid way
+##      to compare MN against the others.
 ##   3. Fitted-vs-actual histogram overlays for a stratified subsample --
 ##      the graphical/posterior-predictive check that should override (1)
 ##      and (2) if a model wins on paper but visibly misses the shape.
@@ -127,6 +136,10 @@ delta_aic <- fits |>
 # test of Mark's own question: does the mid-peak component earn its 2
 # extra degrees of freedom, or is it chasing noise the way M3's extra 2
 # df mostly didn't?
+# M2 -> M5 adds 1 df (gamma freed from M2's implicit gamma=1) -- the
+# tempering alternative to M4: sharpens/flattens M2's OWN peak in place,
+# no relocatable mass, so a win here specifically supports "the peak just
+# needed to be sharper," not "the peak needed to move."
 
 lrt_table <- fits |>
   select(tconst, model, loglik) |>
@@ -137,7 +150,9 @@ lrt_table <- fits |>
     lr_stat_M2_M3 = 2 * (M3 - M2),
     p_M2_M3       = pchisq(lr_stat_M2_M3, df = 2, lower.tail = FALSE),
     lr_stat_M2_M4 = 2 * (M4 - M2),
-    p_M2_M4       = pchisq(lr_stat_M2_M4, df = 2, lower.tail = FALSE)
+    p_M2_M4       = pchisq(lr_stat_M2_M4, df = 2, lower.tail = FALSE),
+    lr_stat_M2_M5 = 2 * (M5 - M2),
+    p_M2_M5       = pchisq(lr_stat_M2_M5, df = 1, lower.tail = FALSE)
   )
 
 message(
@@ -151,6 +166,10 @@ message(
 message(
   "Titles where M4 (mid-peak) beats M2 at p < .05: ",
   sum(lrt_table$p_M2_M4 < 0.05, na.rm = TRUE), " / ", nrow(lrt_table)
+)
+message(
+  "Titles where M5 (tempered core) beats M2 at p < .05: ",
+  sum(lrt_table$p_M2_M5 < 0.05, na.rm = TRUE), " / ", nrow(lrt_table)
 )
 
 write_csv(lrt_table, "data/processed/lrt_results.csv")
@@ -167,15 +186,16 @@ example_tconsts <- titles |>
 histograms_raw <- db_read_histograms() |>
   complete(tconst, rating = 1:10, fill = list(vote_count = 0))
 
-## M0/M1/M2/MN/M4, not M3 -- MN is the Normal-core alternative; M4 is the
-## mid-peak model (now respecified with a fit, not fixed, location -- see
-## 03_fit_models.R's header). 07_polarisation_metrics.R's communicable
-## summary is now built from M4 (see its own header), superseding the
-## earlier M2 basis. M1 added back in per Mark's direct request, after
-## seeing it fixed and taking a bigger win share than the broken version
-## implied.
+## M0/M1/M2/MN/M4/M5, not M3 -- MN is the Normal-core alternative; M4 is
+## the mid-peak model (now respecified with a fit, not fixed, location --
+## see 03_fit_models.R's header); M5 is the tempered-core alternative to
+## M4 (gamma exponent, no relocatable mass). 07_polarisation_metrics.R's
+## communicable summary is still built from M4 (see its own header) --
+## that hasn't changed just because M5 exists as a comparison point. M1
+## added back in per Mark's direct request, after seeing it fixed and
+## taking a bigger win share than the broken version implied.
 plot_data <- fits |>
-  filter(tconst %in% example_tconsts, model %in% c("M0", "M1", "M2", "MN", "M4")) |>
+  filter(tconst %in% example_tconsts, model %in% c("M0", "M1", "M2", "MN", "M4", "M5")) |>
   rowwise() |>
   mutate(fitted = list(fitted_probs(model, params))) |>
   ungroup() |>
@@ -199,26 +219,32 @@ ggplot(plot_data, aes(x = rating)) +
   scale_x_continuous(breaks = 1:10) +
   scale_colour_manual(values = model_colours) +
   labs(
-    title = "Observed vote histograms vs. M0 (smooth-only), M1 (CUB), M2 (+ extra votes), MN (Normal core), M4 (+ mid-peak)",
+    title = "Observed vote histograms vs. M0 (smooth-only), M1 (CUB), M2 (+ extra votes), MN (Normal core), M4 (+ mid-peak), M5 (tempered core)",
     x = "Rating", y = "Proportion of votes", colour = "Model"
   ) +
   theme_minimal()
 
 ggsave("data/processed/fitted_vs_actual.png", width = 12, height = 8, dpi = 150)
 
-## Same 20 titles, same observed bars -- but M2, MN, and M4 each also get
-## a dashed line showing their own core shape (bb_pmf / gaussian_pmf) with
-## every inflation term stripped out entirely, using the SAME fitted core
-## parameters as the solid full-fit line. Per Mark's framing: the more the
-## dashed line already looks like the data on its own, the less that model
-## is leaning on inflation to get there -- "the better model is the one
-## with less need for extra 1s/10s, at least systematically speaking." M0
-## and M1 have no inflation term to strip, so they only get the one
-## (solid) line each, included as a reference. NOTE: with M1 and M4 added
-## this plot now carries 5 solid + 3 dashed = 8 lines per facet -- if
-## that's too busy, trim the `model %in% c(...)` filters below back down.
+## Same titles, same observed bars -- but M2, MN, M4, and M5 each also get
+## a dashed line showing their own core shape (bb_pmf / gaussian_pmf, with
+## M5's core additionally tempered by gamma) with every inflation term
+## stripped out entirely, using the SAME fitted core parameters as the
+## solid full-fit line. Per Mark's framing: the more the dashed line
+## already looks like the data on its own, the less that model is leaning
+## on inflation to get there -- "the better model is the one with less
+## need for extra 1s/10s, at least systematically speaking." M0 and M1
+## have no inflation term to strip, so they only get the one (solid) line
+## each, included as a reference.
+##
+## The final plot below is filtered to just M2/M4/M5 (Mark's own edit) --
+## this is the direct three-way test he wants: does M5's tempering close
+## most of M2's gap with M4 while still leaving the same specific titles
+## behind (e.g. My Mom Jayne, Senna), which would support "M4's edge on
+## those is genuinely about location, not just sharpness"? Change the
+## `model %in% c(...)` filter just below to widen/narrow it.
 plot_data_core <- fits |>
-  filter(tconst %in% example_tconsts, model %in% c("M2", "MN", "M4")) |>
+  filter(tconst %in% example_tconsts, model %in% c("M2", "MN", "M4", "M5")) |>
   rowwise() |>
   mutate(fitted = list(fitted_core_probs(model, params))) |>
   ungroup() |>
@@ -236,8 +262,8 @@ plot_data_core <- fits |>
 
 plot_data_combined <- bind_rows(plot_data |> mutate(curve = "full fit"), plot_data_core)
 
-plot_data_combined |> 
-  filter(model %in% c('M2', 'M4')) |> 
+plot_data_combined |>
+  filter(model %in% c('M2', 'M4', 'M5')) |>
   ggplot(aes(x = rating)) +
   geom_col(aes(y = observed_prop), position = "identity", fill = "grey80") +
   geom_line(aes(y = fitted, colour = model, linetype = curve,
@@ -249,7 +275,7 @@ plot_data_combined |>
     "full fit" = "solid", "core only (no extra 1s/10s)" = 11
   )) +
   labs(
-    title = "Full fit (solid) vs. each model's own core shape with all inflation stripped out (dashed, M2/MN/M4 only)",
+    title = "Full fit (solid) vs. each model's own core shape with all inflation stripped out (dashed, M2/M4/M5)",
     subtitle = "A model leaning less on the solid-to-dashed gap is capturing more of the shape without extra votes",
     x = "Rating", y = "Proportion of votes", colour = "Model", linetype = "Curve"
   ) +

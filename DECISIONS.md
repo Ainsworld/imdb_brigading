@@ -1861,3 +1861,106 @@ explicitly specified either way.
 All of this needs a fresh `run_all_titles()` before any current numbers,
 CSVs, or plots reflect it -- the ~90%-win-rate run predates the
 respecification entirely.
+
+## M5: power-tempering, a 1-df alternative to M4's free location
+
+After the respecified M4 (free `mid_peak_loc`, 2 df) came back winning
+AIC on 96.4% of ~12,043 titles -- UP from the flawed fixed-location
+draft's ~90%, not down -- Mark raised a sharper objection than "is this
+too good to be true": even with the data-reuse problem fixed, a free
+LOCATION plus a free WEIGHT is a generically powerful patch for ANY
+Beta-Binomial-vs-reality misfit, for reasons that have nothing to do
+with anchoring or any specific mechanism. No real rating histogram
+follows a Beta-Binomial exactly, so a point mass that can sit anywhere,
+weighted however much the data wants (up to the 10% cap), will tend to
+improve fit almost everywhere -- that's a property of the mixture
+component's generic flexibility, not evidence of a real, sparse
+psychological effect. Visual support for this from the 30-title
+core-only overlay: M2 and M4 mostly agree, but a few titles (Mark's own
+examples -- My Mom Jayne, Senna) show a STARK disagreement, and Senna's
+in particular implies zero inflation at 10, inconsistent with every other
+signal seen for that kind of title -- exactly the pattern you'd expect if
+a genuinely free-roaming component is sometimes solving the wrong
+problem.
+
+Mark's question: is there a way to add flexibility to M2's core that
+ISN'T a location-relocation cheat -- specifically, a power/exponent or
+logistic transform applied to the Beta-Binomial's own output values?
+
+**M5, as built**: `p_gamma(k) ∝ [BB(k; a, b)]^gamma`, renormalised over
+the 10 cells, with the SAME `softmax3()` boundary-inflation mechanism as
+M2 layered on top exactly as before. `gamma = 1` recovers M2's core
+exactly (for ANY a, b), so M2 -> M5 is a genuinely nested, valid 1-df
+likelihood-ratio test -- the same status as M2 -> M4's 2-df test, just
+cheaper.
+
+**Why this isn't the same kind of cheat as M4's mid-peak**: tempering has
+NO location parameter. `gamma` can only sharpen (>1) or flatten (<1) the
+peak the Beta-Binomial's own `(a, b)` already produce -- it cannot move
+mass anywhere else on the scale. It structurally cannot patch an off-mode
+misfit the way a free-floating point mass can. That's the whole point of
+building it alongside M4 rather than instead of it: if M5 closes most of
+M2's gap with M4 across the corpus while still leaving My Mom Jayne and
+Senna behind (the titles where M2 and M4 visibly disagreed), that's
+direct evidence those specific titles have a genuine off-mode feature
+distinct from "peak needs to be sharper" -- exactly the kind of
+discriminating signal a purely aggregate win-rate table can't give.
+
+**Mark's own prior going in, confirmed by a synthetic check before this
+was wired into the real corpus**: `gamma < 1` (flattening) should be
+close to redundant with what `(a, b)` can already do alone -- lower
+`alpha + beta` already gives a more dispersed Beta-Binomial. `gamma > 1`
+(sharpening beyond anything `(a, b)` alone can reach -- Beta-Binomial's
+own `alpha + beta -> infinity` limit is already its tightest possible
+shape, a plain Binomial) is where the real work should happen. A quick
+synthetic-data check (Python, `scipy.optimize`, not the R pipeline
+itself) on a simulated sharply-peaked 10-cell histogram confirmed exactly
+this: the optimiser converged to `gamma ≈ 1.9` (sharpening, not
+flattening), producing a 1-df LRT statistic over 1,500 -- a real,
+decisive improvement over M2 for a title whose true shape genuinely needs
+more peakedness than any `(a, b)` pair can supply on its own.
+
+**A real numerical hazard, same family as the softmax3 crash**: the naive
+implementation (`core <- f^gamma; core / sum(core)`) underflows to an
+all-zero vector (`0/0 = NaN`) once gamma pushes every `f^gamma` entry
+below double precision's smallest representable value -- reachable if
+BFGS's line search drives `log(gamma)` far enough to overflow `exp()`.
+Caught by stress-testing the same synthetic setup at extreme gamma values
+in Python before writing the R version -- confirmed the naive form
+produces exactly this NaN at gamma = Inf (and would rely entirely on
+`neg_loglik_multinom()`'s downstream `!is.finite(p)` guard to avoid
+crashing, rather than being clean at the source). Fixed the same way
+`softmax3()` was: a new shared helper, `temper_pmf()`, works in log-space
+and subtracts the max shifted log-weight before exponentiating, so the
+largest entry is always exactly `exp(0) = 1` and nothing can overflow;
+verified numerically stable across gamma from `1e-300` to `1e+300` in the
+same Python stress test, with only literal `gamma = Inf` still able to
+produce a NaN (caught downstream exactly as before, several layers deep).
+
+**Deliberately not changed**: `07_polarisation_metrics.R`'s basis stays
+on M4, not M5 -- this is a comparison/diagnostic model, not (yet) a
+replacement. Whether M5 should replace, supplement, or just inform M4's
+place in the write-up is still open, pending the actual corpus run and a
+direct look at whether M5 closes the gap on the specific titles that
+motivated building it.
+
+**Multi-start dropped for M5, per Mark's request, once the corpus run
+turned out noticeably slower than expected.** `fit_M5()` originally
+copied M1/MN/M4's multi-start pattern (4 qualitatively different gamma
+starting points -- 0.5, 1, 2, 4 -- each with fit_with_restarts()'s own 3
+jittered restarts, 12 optim() calls/title total), on the theory that
+gamma might have the same one-sided local-optimum trap M1's xi and MN's
+mu turned out to have. The synthetic pre-check run before wiring M5 into
+the real pipeline (see above) already showed BFGS converging to the same
+gamma from all four starts on a test histogram -- i.e. no evidence of
+that pathology for this parameter -- so the 4-candidate scheme was
+mostly buying safety margin the data didn't seem to need. Dropped to a
+single start at gamma = 1 (M2's own value), cutting M5 from 12 to 3
+optim() calls/title -- same cost as M0/M2/M3 -- and per-title cost across
+the whole corpus from ~54 to ~45 optim() calls. Flagged in fit_M5()'s own
+doc comment as reversible: if a future run shows this single-start
+version converging to a visibly worse loglik than the old 4-candidate
+version would have on some subset of titles, that's the actual evidence
+needed to reinstate multi-start -- not decided from a prior hunch either
+way, the same standard this project has held every other init-scheme
+decision to.

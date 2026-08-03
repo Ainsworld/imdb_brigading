@@ -155,6 +155,42 @@
 ##         Mark treats as a real (if mechanistically uncertain) feature of
 ##         the honest consensus rather than contamination. See 07's own
 ##         header for the full reasoning.
+##
+##   M5 -- M2 with its Beta-Binomial core "tempered" by a power exponent
+##         gamma: p_gamma(k) ∝ [BB(k; a, b)]^gamma, renormalised over the
+##         10 cells, THEN the SAME softmax3() boundary-inflation mechanism
+##         as M2 layered on top. gamma = 1 recovers M2's core exactly, for
+##         ANY a, b -- so M2 -> M5 is a genuinely nested, valid 1-df
+##         likelihood-ratio test, same status as M2 -> M4's 2-df test.
+##
+##         Built directly in response to the M4 discomfort: M4's free
+##         `mid_peak_loc` can relocate mass ANYWHERE, which means it can
+##         patch not just a genuine off-mode phenomenon but also plain
+##         Beta-Binomial-vs-reality misspecification, wherever that
+##         happens to bite for a given title -- a generic flexibility
+##         problem, not a specific test of anything. Tempering has no
+##         location parameter at all: gamma can only sharpen (>1) or
+##         flatten (<1) the peak the Beta-Binomial's OWN (a,b) already
+##         imply. It cannot move mass anywhere else, so it cannot silently
+##         absorb an off-mode misfit the way M4 can -- if M5 closes most of
+##         M2's gap with M4 while leaving the same specific titles behind
+##         (Mark's own examples: My Mom Jayne, Senna -- titles where M2 and
+##         M4 visibly disagree), that's real evidence those titles have a
+##         genuine off-mode feature, not just an under-sharpened peak.
+##
+##         Mark's own prior, going in: gamma < 1 (flattening) is probably
+##         near-redundant with what (a,b) can already do alone (lower
+##         alpha+beta already gives a more dispersed Beta-Binomial) --
+##         gamma > 1 (sharpening BEYOND anything (a,b) alone can reach,
+##         since alpha+beta -> infinity's limit is already the tightest a
+##         Beta-Binomial can get, a plain Binomial) is where this should
+##         actually earn its keep. fit_M5() originally tried multiple
+##         starting values either side of gamma = 1 to guard against a
+##         one-sided local-optimum trap (same practice as M1's xi, MN's
+##         mu, M4's piM) -- DROPPED per Mark's request once a synthetic
+##         pre-check showed gamma converging to the same value regardless
+##         of starting point, unlike those other parameters' confirmed
+##         pathologies. Single start now, same optim() cost as M0/M2/M3.
 
 library(tidyverse)
 library(extraDistr)  # dbbinom()
@@ -223,6 +259,31 @@ softmax3 <- function(z1, z10) {
   list(p_none = w[1], pi1 = w[2], pi10 = w[3])
 }
 
+## M5's power-tempering: p_gamma(k) ∝ [f(k)]^gamma, renormalised over the
+## 10 cells. Deliberately NOT computed as the naive `core <- f^gamma;
+## core / sum(core)` -- that underflows to an all-zero vector (0/0 = NaN)
+## whenever gamma pushes every f^gamma entry below double-precision's
+## smallest representable value, which BFGS's unbounded line search can
+## reach for a large enough gamma (log(gamma) itself would need to
+## overflow exp(), i.e. > ~710, to hit this exactly -- rare, but this is
+## the SAME class of bug as softmax3()'s (see its own comment): a
+## numerically-unstable normalisation that's mathematically fine but can
+## silently produce NaN under an aggressive optimiser. Fixed the same way
+## -- work in log-space and subtract the max shifted log-weight before
+## exponentiating, so the largest entry is always exactly exp(0) = 1 and
+## nothing can overflow; only genuinely-infinite gamma (not just large)
+## can still produce NaN here, which neg_loglik_multinom()'s existing
+## `!is.finite(p)` guard already catches and converts to a safe Inf.
+## `pmax(f, eps)` guards log(0) for any rating cell dbbinom() returns as
+## an exact zero (possible at extreme a/b), so log_f is always finite.
+temper_pmf <- function(f, gamma) {
+  log_f <- log(pmax(f, eps))
+  z <- gamma * log_f
+  z <- z - max(z)
+  w <- exp(z)
+  w / sum(w)
+}
+
 ## Point-mass pmf for M4's mid-peak inflation component: all its weight
 ## split between the two integer ratings nearest `loc`, in proportion to
 ## distance -- e.g. loc 7.8 puts 0.8 on rating 8 and 0.2 on rating 7.
@@ -277,6 +338,13 @@ fitted_probs <- function(model, params) {
       p_none <- 1 - params$pi1 - params$pi10 - params$piM
       p_none * f + params$pi1 * e1 + params$pi10 * e10 +
         params$piM * mid_peak_pmf(params$mid_peak_loc)
+    },
+    M5 = {
+      f <- bb_pmf(params$a, params$b)
+      core <- temper_pmf(f, params$gamma)
+      c(params$pi1 + (1 - params$pi1 - params$pi10) * core[1],
+        (1 - params$pi1 - params$pi10) * core[2:9],
+        params$pi10 + (1 - params$pi1 - params$pi10) * core[10])
     }
   )
 }
@@ -306,6 +374,12 @@ fitted_probs <- function(model, params) {
 #' built for); `core_mean` asks "where does the honest, non-boundary-
 #' polarised consensus sit" (a reporting question, per Mark's own framing
 #' that only the 1s/10s should count as removed).
+#'
+#' NOTE for M5: "core" here is the TEMPERED Beta-Binomial (f^gamma,
+#' renormalised) with only the boundary inflation stripped -- gamma itself
+#' stays baked into the core shape, since tempering isn't a form of
+#' inflation in the M2/M4 sense (no separate vote-share parameter, no
+#' location of its own) -- it's a reshaping of the SAME core family.
 fitted_core_probs <- function(model, params) {
   switch(model,
     M0 = bb_pmf(params$a, params$b),
@@ -313,7 +387,12 @@ fitted_core_probs <- function(model, params) {
     M2 = (1 - params$pi1 - params$pi10) * bb_pmf(params$a, params$b),
     M3 = (1 - params$pi1 - params$pi10) * bb_pmf(params$a, params$b),
     MN = (1 - params$pi1 - params$pi10) * gaussian_pmf(params$mu, params$sigma),
-    M4 = (1 - params$pi1 - params$pi10 - params$piM) * bb_pmf(params$a, params$b)
+    M4 = (1 - params$pi1 - params$pi10 - params$piM) * bb_pmf(params$a, params$b),
+    M5 = {
+      f <- bb_pmf(params$a, params$b)
+      core <- temper_pmf(f, params$gamma)
+      (1 - params$pi1 - params$pi10) * core
+    }
   )
 }
 
@@ -583,6 +662,57 @@ fit_M4 <- function(counts) {
   )
 }
 
+#' M2 with the Beta-Binomial core "tempered" by a power exponent gamma --
+#' see the header comment above for the full motivation (Mark's proposed
+#' alternative to M4's free-floating mid-peak location). gamma is mapped
+#' through exp() so it's unconstrained in the optimiser but always > 0;
+#' gamma = 1 (par[3] = 0 = log(1)) recovers M2's core exactly, which is
+#' also this function's first starting value.
+#'
+#' Single starting value (gamma = 1, i.e. M2's own core), relying on
+#' fit_with_restarts()'s own 3 jittered restarts rather than the
+#' multiple-qualitatively-different-starts scheme M1/MN/M4 needed --
+#' DROPPED per Mark's explicit request once a synthetic pre-check (see
+#' DECISIONS.md) showed BFGS converging to the SAME gamma from four very
+#' different starting points (0.5, 1, 2, 4) on a test histogram, unlike
+#' M1's xi or MN's mu, which had a genuine, confirmed one-sided
+#' local-optimum trap. gamma appears to be a well-behaved, close-to-convex
+#' parameter for this likelihood, not a corner-collapsing mixture weight,
+#' so the extra 9 optim() calls/title the 4-candidate scheme cost weren't
+#' earning their keep -- this cuts M5 from 12 to 3 optim() calls/title,
+#' the same cost as M0/M2/M3. If a future corpus run turns up titles where
+#' this single start clearly under-performs the old 4-candidate version
+#' (compare loglik directly, it's the only way to tell), that's the signal
+#' to reinstate multi-start, not a hunch either way.
+fit_M5 <- function(counts) {
+  nll <- function(par) {
+    a     <- exp(par[1]); b <- exp(par[2])
+    gamma <- exp(par[3])
+    sm    <- softmax3(par[4], par[5])
+    f     <- bb_pmf(a, b)
+    core  <- temper_pmf(f, gamma)
+    p <- c(sm$pi1 + sm$p_none * core[1],
+           sm$p_none * core[2:9],
+           sm$pi10 + sm$p_none * core[10])
+    neg_loglik_multinom(counts, p)
+  }
+
+  fit <- fit_with_restarts(
+    nll, inits = c(log(2), log(2), log(1), qlogis(0.05), qlogis(0.05))
+  )
+
+  a <- exp(fit$par[1]); b <- exp(fit$par[2]); gamma <- exp(fit$par[3])
+  sm <- softmax3(fit$par[4], fit$par[5])
+  tibble(
+    model = "M5", k = 5L,
+    loglik = -fit$value, converged = fit$convergence == 0,
+    params = list(list(
+      a = a, b = b, gamma = gamma,
+      pi1 = sm$pi1, pi10 = sm$pi10
+    ))
+  )
+}
+
 #' Interval-censored Normal + the SAME boundary-inflation term as M2 -- see
 #' gaussian_pmf() and the header comment above for what this is and why the
 #' inflation term had to be added (a censored Normal with no way to place
@@ -672,7 +802,8 @@ fit_MN <- function(counts) {
 fit_all_models <- function(counts, tconst, n_votes) {
   fits <- tryCatch(
     bind_rows(
-      fit_M0(counts), fit_M1(counts), fit_M2(counts), fit_M3(counts), fit_MN(counts), fit_M4(counts)
+      fit_M0(counts), fit_M1(counts), fit_M2(counts), fit_M3(counts), fit_MN(counts),
+      fit_M4(counts), fit_M5(counts)
     ),
     error = function(e) {
       message("SKIPPED ", tconst, " -- fitting failed: ", conditionMessage(e))
@@ -700,12 +831,13 @@ fit_all_models <- function(counts, tconst, n_votes) {
 ## Every title's fit is completely independent of every other title's --
 ## no shared state, nothing sequential about it -- so this is an
 ## embarrassingly parallel loop, and by far the biggest lever available
-## for speed. Each title now runs ~33 optim() calls across the 5 models
-## (M1 and MN both went from 3 to 12 optim() calls each after the
-## multi-start initialisation fix -- see their own doc comments -- so this
-## got noticeably slower at the same time it got more correct; parallelising
-## across titles is the direct countermeasure to that added cost, not just
-## a generic speed-up).
+## for speed. Each title now runs ~45 optim() calls across the 7 models
+## (M0/M2/M3/M5 at 3 each; M4 at 9; M1/MN at 12 each, needing multi-start
+## after their own confirmed initialisation-pathology fixes -- M5 tried
+## multi-start too but dropped it once a synthetic pre-check showed no
+## sign of the same pathology, see fit_M5()'s own doc comment);
+## parallelising across titles is the direct countermeasure to that added
+## cost, not just a generic speed-up.
 ##
 ## Uses `future`/`furrr` (`install.packages(c("future", "furrr"))` if not
 ## already installed) rather than `parallel::mclapply()`, because mclapply

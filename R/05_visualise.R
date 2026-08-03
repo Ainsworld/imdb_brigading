@@ -33,8 +33,8 @@ load_bakeoff_data <- function(fits_path = "data/processed/model_fits_full.rds") 
 # ---- per-title plot ---------------------------------------------------------
 
 model_colours <- c(
-  M0 = "#4C72B0", M1 = "#DD8452", M2 = "#55A868", M3 = "#C44E52", MN = "#8172B2",
-  M4 = "#937860"
+  M0 = "#4C72B0", M1 = "#DD8452", M2 = "#3ab055", M3 = "#C44E52", MN = "#8172B2",
+  M4 = "#ab6f3b", M5 = "#d3b750"
 )
 
 #' Observed vote histogram for one title, with M0-M3 fits overlaid.
@@ -43,9 +43,9 @@ model_colours <- c(
 #' @param fits      output of load_bakeoff_data()$fits (has a `params` list-col)
 #' @param histograms output of load_bakeoff_data()$histograms
 #' @param titles    output of load_bakeoff_data()$titles (for the plot title)
-#' @param models    which of M0:M4/MN to draw (default all six)
+#' @param models    which of M0:M5/MN to draw (default all seven)
 plot_title_fit <- function(tconst, fits, histograms, titles = NULL,
-                            models = c("M0", "M1", "M2", "M3", "MN", "M4")) {
+                            models = c("M0", "M1", "M2", "M3", "MN", "M4", "M5")) {
 
   obs <- histograms |>
     filter(tconst == .env$tconst) |>
